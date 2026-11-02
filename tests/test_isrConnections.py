@@ -46,6 +46,39 @@ class PfsIsrConnectionsTestCase(lsst.utils.tests.TestCase):
         self.assertIn("badRefPixels", connections.prerequisiteInputs)
         self.assertEqual(connections.badRefPixels.minimum, 0)
 
+    def testPersistenceIsOffByDefault(self):
+        """Persistence correction is opt-in.
+
+        The coefficients are fitted from partial illumination of the
+        detector, so until coverage is real the correction must not be
+        applied to pixels that never constrained it.
+        """
+        config = PfsIsrTask.ConfigClass()
+        self.assertFalse(config.h4.doPersistence)
+        connections = PfsIsrConnections(config=config)
+        self.assertNotIn("persistenceModel", connections.prerequisiteInputs)
+        self.assertNotIn("persistenceState", connections.inputs)
+
+    def testPersistenceModelIsOptionalWhenEnabled(self):
+        """Enabled, the model is present but optional, like the other calibs."""
+        config = PfsIsrTask.ConfigClass()
+        config.h4.doPersistence = True
+        connections = PfsIsrConnections(config=config)
+        self.assertIn("persistenceModel", connections.prerequisiteInputs)
+        self.assertEqual(connections.persistenceModel.minimum, 0)
+
+    def testPersistenceStateIsAnOrdinaryInput(self):
+        """The per-visit state comes from a task in the same pipeline, not
+        from a calib collection, so it is an Input rather than a
+        PrerequisiteInput."""
+        config = PfsIsrTask.ConfigClass()
+        config.h4.doPersistence = True
+        connections = PfsIsrConnections(config=config)
+        self.assertIn("persistenceState", connections.inputs)
+        self.assertEqual(
+            set(connections.persistenceState.dimensions),
+            {"instrument", "visit", "arm", "spectrograph"})
+
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass

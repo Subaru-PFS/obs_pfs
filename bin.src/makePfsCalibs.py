@@ -49,6 +49,11 @@ DATASET_TYPES = {
     "badRefPixels": ("NirBadRefPixels", ("instrument", "arm", "spectrograph")),
     "h4Linearity": ("H4Linearity", ("instrument", "arm", "spectrograph")),
     "defects": ("Defects", ("instrument", "detector", "arm", "spectrograph")),
+    # Fitted rather than shipped in drp_pfs_data, so there is no install*
+    # function for it: fitPersistence.py certifies what it fits, the way
+    # nirSuperdark does for nirDark. Listed here so --register-dataset-types
+    # can create it ahead of the first fit.
+    "persistenceModel": ("PersistenceModel", ("instrument", "arm", "spectrograph")),
 }
 
 

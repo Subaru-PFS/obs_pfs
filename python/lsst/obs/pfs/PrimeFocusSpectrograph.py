@@ -175,6 +175,23 @@ class PrimeFocusSpectrograph(Instrument):
         )
         self.registerDatasetType(
             registry,
+            "persistenceModel",
+            ["instrument", "arm", "spectrograph"],
+            "PersistenceModel",
+            True,
+        )
+        # Per-visit trap populations. Not a calibration: it describes one
+        # exposure's inherited state, not the detector, so it is neither
+        # time-indexed nor shared between visits.
+        self.registerDatasetType(
+            registry,
+            "persistenceState",
+            ["instrument", "visit", "arm", "spectrograph"],
+            "ImageCube",
+            False,
+        )
+        self.registerDatasetType(
+            registry,
             "defects",
             ["instrument", "detector", "arm", "spectrograph"],
             "Defects",

@@ -311,6 +311,101 @@ class PfsRaw:
         """Return the number of reads"""
         return self.metadata.get("W_H4NRED") if self.isNir() else 1
 
+    @property
+    def frameTime(self) -> float:
+        """Seconds per read, from ``W_H4FRMT``.
+
+        The ASIC clocks the array at a fixed cadence, so this is the only
+        timing information the ramp carries: the per-read extension headers
+        hold read *numbers*, not timestamps. ``DARKTIME`` equals
+        ``frameTime * getNumReads()``.
+
+        Raises
+        ------
+        RuntimeError
+            If the card is absent or non-physical. A missing cadence
+            defaulted to zero would collapse every read onto one time and
+            silently destroy any time-dependent model fitted to the ramp,
+            so this fails loudly instead.
+        """
+        frame = self.metadata.get("W_H4FRMT")
+        if frame is None:
+            raise RuntimeError(
+                f"no W_H4FRMT card in {self.path}; per-read times are unavailable"
+            )
+        frame = float(frame)
+        if not frame > 0.0:
+            raise RuntimeError(f"W_H4FRMT={frame} in {self.path} is non-physical")
+        return frame
+
+    def readTime(self, readNum: int) -> float:
+        """Seconds from the start of the ramp to the completion of a read.
+
+        0-indexed, and negative indices count from the end, matching
+        :meth:`positiveIndex`. Read ``k`` integrates over
+        ``[k*frameTime, (k+1)*frameTime]`` and is timestamped at the end of
+        that interval, so ``readTime(-1)`` is the full ramp duration and
+        equals the ``DARKTIME`` header.
+
+        The array is scanned progressively within a read, so pixels read
+        early in the frame are sampled slightly before those read late. That
+        sub-frameTime skew is ignored here.
+
+        Parameters
+        ----------
+        readNum : `int`
+            0-indexed read number; negative counts from the end.
+
+        Returns
+        -------
+        time : `float`
+            Seconds since the ramp start.
+        """
+        return (self.positiveIndex(readNum) + 1)*self.frameTime
+
+    def readTimes(self) -> np.ndarray:
+        """Seconds from the start of the ramp for every read.
+
+        The whole-ramp form of :meth:`readTime`; models are evaluated over
+        entire ramps, and a scalar-only accessor would force a Python loop
+        per read.
+
+        Returns
+        -------
+        times : `np.ndarray`
+            ``(getNumReads(),)`` float64, increasing.
+        """
+        return (np.arange(self.getNumReads(), dtype=float) + 1.0)*self.frameTime
+
+    def readMjd(self, readNum: int) -> float:
+        """MJD at which a read completed.
+
+        :meth:`readTime` offset from the ramp start, ``MJD-STR``. This is the
+        absolute clock a persistence model needs in order to relate one
+        exposure's ramp to another's.
+
+        Parameters
+        ----------
+        readNum : `int`
+            0-indexed read number; negative counts from the end.
+
+        Returns
+        -------
+        mjd : `float`
+            MJD of the read, in days.
+
+        Raises
+        ------
+        RuntimeError
+            If ``MJD-STR`` is absent.
+        """
+        start = self.metadata.get("MJD-STR")
+        if start is None:
+            raise RuntimeError(
+                f"no MJD-STR card in {self.path}; absolute read times are unavailable"
+            )
+        return float(start) + self.readTime(readNum)/86400.0
+
     def getNirImage(self, bbox: Optional["Box2I"] = None) -> ImageF:
         """Return a quicklook estimate of the NIR image
 

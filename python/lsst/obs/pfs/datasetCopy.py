@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Bulky intermediates that exist only to be consumed by a later step. Promoting
 # them into a shared collection is almost always a mistake, so copying one has to
 # be asked for explicitly.
-INTERMEDIATE_DATASET_TYPES = frozenset({"rawISRCube"})
+INTERMEDIATE_DATASET_TYPES = frozenset({"rawISRCube", "persistenceState"})
 
 
 def findDatasets(butler: Butler,
