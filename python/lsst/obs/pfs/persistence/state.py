@@ -33,12 +33,14 @@ subclass rather than here; this module is the propagator, not the model.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional, Tuple
+import copy
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-__all__ = ("advance", "TrapState", "SECONDS_PER_DAY")
+__all__ = ("advance", "TrapState", "SECONDS_PER_DAY", "PersistenceState", "IntegratedVisit",
+           "DOSE_SOURCES")
 
 #: Days to seconds. Read times come from FITS MJDs; the engine works in seconds.
 SECONDS_PER_DAY = 86400.0
@@ -254,3 +256,118 @@ class TrapState:
     def copy(self) -> "TrapState":
         """An independent copy, so a trial propagation cannot disturb the original."""
         return TrapState(trapped=self.trapped.copy(), tau=self.tau.copy(), mjd=self.mjd)
+
+
+#: How a visit's dose entered a state: read from its ``postISRCCD``, built
+#: from a template (hidden exposures), or taken as zero.
+DOSE_SOURCES = ("measured", "templated", "zero")
+
+
+@dataclass(frozen=True)
+class IntegratedVisit:
+    """A visit a state integrated, and where its dose came from.
+
+    Attributes
+    ----------
+    visit : `int`
+        Visit number.
+    source : `str`
+        One of `DOSE_SOURCES`.
+    """
+
+    visit: int
+    source: str
+
+    def __post_init__(self) -> None:
+        if self.source not in DOSE_SOURCES:
+            raise ValueError(f"dose source must be one of {DOSE_SOURCES}, got {self.source!r}")
+        object.__setattr__(self, "visit", int(self.visit))
+
+
+def _packageVersion() -> str:
+    from .io import packageVersion
+    return packageVersion()
+
+
+@dataclass
+class PersistenceState:
+    """Trapped charge per class per pixel of one detector, at one moment.
+
+    Stored losslessly (`~lsst.obs.pfs.persistence.io.saveState`), with what
+    is needed to tell how it was built.
+
+    Attributes
+    ----------
+    trapped : `np.ndarray`
+        ``(nClass, H, W)`` float32, e-. Converted to float32 on construction.
+    tau : `np.ndarray`
+        ``(nClass,)`` time constants of the classes, s, ascending.
+    mjd : `float`
+        The time the state is valid at, on this camera's clock.
+    spectrograph : `int`
+        The n camera, 1-4.
+    modelTag : `str`
+        The model and parameter version that built it.
+    doseTag : `str`
+        The reductions its doses came from.
+    checkpoint : `str`, optional
+        Store-relative path of the checkpoint it started from; `None` for a
+        start from empty traps.
+    visits : `list` [`IntegratedVisit`]
+        The visits it integrated since that start, in time order.
+    flags : `np.ndarray`
+        ``(H, W)`` uint8 per-pixel flags (bits set by the engine); zero by
+        default.
+    provenance : `dict` [`str`, `object`]
+        Anything else worth recording (JSON-serialisable): e.g. the hidden
+        fraction of the dose, reasons the state is unreliable.
+    obsPfsVersion : `str`
+        The obs_pfs version that built it; the current one by default.
+    """
+
+    trapped: np.ndarray
+    tau: np.ndarray
+    mjd: float
+    spectrograph: int
+    modelTag: str
+    doseTag: str
+    checkpoint: Optional[str] = None
+    visits: List[IntegratedVisit] = field(default_factory=list)
+    flags: Optional[np.ndarray] = None
+    provenance: Dict[str, Any] = field(default_factory=dict)
+    obsPfsVersion: str = field(default_factory=_packageVersion)
+
+    def __post_init__(self) -> None:
+        self.trapped = np.asarray(self.trapped, dtype=np.float32)
+        self.tau = np.asarray(self.tau, dtype=float)
+        if self.trapped.ndim != 3:
+            raise ValueError(f"trapped must be (nClass, H, W), got {self.trapped.shape}")
+        if self.tau.shape != (self.trapped.shape[0],):
+            raise ValueError(f"{self.trapped.shape[0]} classes but tau is {self.tau.shape}")
+        if self.flags is None:
+            self.flags = np.zeros(self.shape, dtype=np.uint8)
+        else:
+            self.flags = np.asarray(self.flags, dtype=np.uint8)
+            if self.flags.shape != self.shape:
+                raise ValueError(f"flags are {self.flags.shape} but the image is {self.shape}")
+        self.mjd = float(self.mjd)
+        self.spectrograph = int(self.spectrograph)
+        self.visits = list(self.visits)
+
+    @property
+    def shape(self) -> Tuple[int, int]:
+        """``(H, W)`` of the image (`tuple`)."""
+        return self.trapped.shape[1:]
+
+    @property
+    def nClass(self) -> int:
+        """Number of trap classes (`int`)."""
+        return len(self.tau)
+
+    def copy(self) -> "PersistenceState":
+        """An independent copy."""
+        return PersistenceState(
+            trapped=self.trapped.copy(), tau=self.tau.copy(), mjd=self.mjd,
+            spectrograph=self.spectrograph, modelTag=self.modelTag, doseTag=self.doseTag,
+            checkpoint=self.checkpoint, visits=list(self.visits), flags=self.flags.copy(),
+            provenance=copy.deepcopy(self.provenance), obsPfsVersion=self.obsPfsVersion)

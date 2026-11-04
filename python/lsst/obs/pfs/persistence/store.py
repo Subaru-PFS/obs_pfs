@@ -1,0 +1,180 @@
+"""The file store for the engine's products, outside the butler.
+
+Nothing here is a registered dataset type. Paths are a pure function of the
+tags, night, visit and detector, so moving to butler datasets later is
+mechanical::
+
+    <root>/
+      models/<modelTag>/model-n<d>.fits                                  parameters
+      state/<modelTag>/<doseTag>/<day_obs>/state-<visit>-n<d>.fits       start of a visit's ramp
+      state/<modelTag>/<doseTag>/checkpoint-<day_obs>-n<d>.fits          end of a night
+      image/<modelTag>/<doseTag>/<day_obs>/image-<visit>-n<d>.fits       subtracted release
+
+``modelTag`` names the model and parameter version, ``doseTag`` the
+reductions the doses came from. Every write is atomic and creates the
+directories it needs.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+import numpy as np
+from astropy.io import fits
+
+from .grids import nativeArray
+from .io import loadFits, loadState, saveFits, saveState, writeAtomic
+from .state import PersistenceState
+from .types import PersistenceModel
+
+__all__ = ("PersistenceStore",)
+
+_CHECKPOINT = re.compile(r"^checkpoint-(\d{8})-n(\d)\.fits$")
+
+
+def _tag(tag: str) -> str:
+    if not isinstance(tag, str) or not tag or "/" in tag or tag in (".", ".."):
+        raise ValueError(f"a tag must be one non-empty path component, got {tag!r}")
+    return tag
+
+
+def _detector(spectrograph: int) -> str:
+    spectrograph = int(spectrograph)
+    if not 1 <= spectrograph <= 4:
+        raise ValueError(f"spectrograph must be 1-4, got {spectrograph}")
+    return f"n{spectrograph}"
+
+
+def _dayObs(dayObs: int) -> str:
+    text = str(int(dayObs))
+    if len(text) != 8:
+        raise ValueError(f"day_obs must be YYYYMMDD, got {dayObs}")
+    return text
+
+
+class PersistenceStore:
+    """Read and write the engine's files under one root.
+
+    Parameters
+    ----------
+    root : `str` or `pathlib.Path`
+        The store's root directory.
+    """
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root)
+
+    def __repr__(self) -> str:
+        return f"PersistenceStore({str(self.root)!r})"
+
+    # Paths
+
+    def modelPath(self, modelTag: str, spectrograph: int) -> Path:
+        """Where a detector's model parameters live."""
+        return self.root/"models"/_tag(modelTag)/f"model-{_detector(spectrograph)}.fits"
+
+    def statePath(self, modelTag: str, doseTag: str, dayObs: int, visit: int,
+                  spectrograph: int) -> Path:
+        """Where the state at the start of a visit's ramp lives."""
+        return (self.root/"state"/_tag(modelTag)/_tag(doseTag)/_dayObs(dayObs)
+                / f"state-{int(visit)}-{_detector(spectrograph)}.fits")
+
+    def checkpointPath(self, modelTag: str, doseTag: str, dayObs: int, spectrograph: int) -> Path:
+        """Where the state at the end of a night lives."""
+        return (self.root/"state"/_tag(modelTag)/_tag(doseTag)
+                / f"checkpoint-{_dayObs(dayObs)}-{_detector(spectrograph)}.fits")
+
+    def imagePath(self, modelTag: str, doseTag: str, dayObs: int, visit: int,
+                  spectrograph: int) -> Path:
+        """Where the release subtracted from a visit lives."""
+        return (self.root/"image"/_tag(modelTag)/_tag(doseTag)/_dayObs(dayObs)
+                / f"image-{int(visit)}-{_detector(spectrograph)}.fits")
+
+    def relative(self, path: str | Path) -> str:
+        """``path`` relative to the root, as recorded in provenance."""
+        return str(Path(path).relative_to(self.root))
+
+    # Models
+
+    def writeModel(self, model: PersistenceModel, modelTag: str, spectrograph: int) -> Path:
+        """Write a detector's model; returns its path."""
+        path = self.modelPath(modelTag, spectrograph)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        saveFits(path, model)
+        return path
+
+    def readModel(self, modelTag: str, spectrograph: int) -> PersistenceModel:
+        """Read a detector's model."""
+        return loadFits(self.modelPath(modelTag, spectrograph))
+
+    # States
+
+    def writeState(self, state: PersistenceState, dayObs: int, visit: int) -> Path:
+        """Write the state at the start of ``visit``'s ramp; returns its path."""
+        path = self.statePath(state.modelTag, state.doseTag, dayObs, visit, state.spectrograph)
+        return self._writeState(path, state)
+
+    def readState(self, modelTag: str, doseTag: str, dayObs: int, visit: int,
+                  spectrograph: int) -> PersistenceState:
+        """Read the state at the start of ``visit``'s ramp."""
+        return self._readState(self.statePath(modelTag, doseTag, dayObs, visit, spectrograph),
+                               spectrograph)
+
+    def writeCheckpoint(self, state: PersistenceState, dayObs: int) -> Path:
+        """Write the state at the end of night ``dayObs``; returns its path."""
+        path = self.checkpointPath(state.modelTag, state.doseTag, dayObs, state.spectrograph)
+        return self._writeState(path, state)
+
+    def readCheckpoint(self, modelTag: str, doseTag: str, dayObs: int,
+                       spectrograph: int) -> PersistenceState:
+        """Read the state at the end of night ``dayObs``."""
+        return self._readState(self.checkpointPath(modelTag, doseTag, dayObs, spectrograph),
+                               spectrograph)
+
+    def latestCheckpoint(self, modelTag: str, doseTag: str, spectrograph: int,
+                         before: int) -> Optional[int]:
+        """The latest night before ``before`` with a checkpoint, or `None`."""
+        directory = self.root/"state"/_tag(modelTag)/_tag(doseTag)
+        detector = _detector(spectrograph)
+        limit = int(_dayObs(before))
+        nights = []
+        if directory.is_dir():
+            for path in directory.iterdir():
+                match = _CHECKPOINT.match(path.name)
+                if match and f"n{match.group(2)}" == detector and int(match.group(1)) < limit:
+                    nights.append(int(match.group(1)))
+        return max(nights) if nights else None
+
+    # Subtracted images
+
+    def writeImage(self, image: np.ndarray, metadata: Mapping[str, Any], modelTag: str,
+                   doseTag: str, dayObs: int, visit: int, spectrograph: int) -> Path:
+        """Write the release subtracted from a visit, with header cards; returns its path."""
+        path = self.imagePath(modelTag, doseTag, dayObs, visit, spectrograph)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        primary = fits.PrimaryHDU()
+        for key, value in metadata.items():
+            primary.header[key] = value
+        writeAtomic(fits.HDUList([primary, fits.ImageHDU(data=np.asarray(image), name="IMAGE")]),
+                    path)
+        return path
+
+    def readImage(self, modelTag: str, doseTag: str, dayObs: int, visit: int,
+                  spectrograph: int) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Read a subtracted image and its header cards."""
+        path = self.imagePath(modelTag, doseTag, dayObs, visit, spectrograph)
+        with fits.open(path, memmap=False) as hdul:
+            return nativeArray(hdul["IMAGE"].data), dict(hdul[0].header)
+
+    def _writeState(self, path: Path, state: PersistenceState) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        saveState(path, state)
+        return path
+
+    def _readState(self, path: Path, spectrograph: int) -> PersistenceState:
+        state = loadState(path)
+        if state.spectrograph != int(spectrograph):
+            raise RuntimeError(f"{path} holds a state for n{state.spectrograph}, not n{spectrograph}")
+        return state

@@ -10,6 +10,16 @@ A model file's layout:
   per parameter, ``BPMASK`` (uint8, per pixel), each only when present;
 - ``PROVENANCE``: a key/value table, values JSON.
 
+A state file's layout (`saveState`):
+
+- **PRIMARY** (header only): ``SPECTRO``, ``MODELTAG``, ``DOSETAG``,
+  ``CHECKPNT`` (absent for a start from empty traps), ``STATEMJD`` (for
+  reading by eye), ``PERSVER`` (the obs_pfs version that built the state) and
+  ``WRITTEN``;
+- ``TRAPPED`` ``(nClass, H, W)`` float32, uncompressed; ``TAU`` float64;
+  ``MJD`` (one float64, the exact time); ``FLAGS`` ``(H, W)`` uint8;
+- ``VISITS``: the integrated visits and their dose sources; ``PROVENANCE``.
+
 Arrays are written at their own dtype, so a round trip is bit-for-bit. Files
 are written atomically: to ``.<name>`` in the same directory, then renamed.
 """
@@ -27,10 +37,11 @@ from astropy.io import fits
 
 from .grids import nativeArray, parametersFromHdus, parametersToHdus
 from .models import MODEL_REGISTRY
+from .state import IntegratedVisit, PersistenceState
 from .types import PersistenceModel
 
-__all__ = ("saveFits", "loadFits", "writeAtomic", "provenanceToHdu", "provenanceFromHdu",
-           "packageVersion")
+__all__ = ("saveFits", "loadFits", "saveState", "loadState", "writeAtomic", "provenanceToHdu",
+           "provenanceFromHdu", "packageVersion")
 
 
 def packageVersion() -> str:
@@ -84,7 +95,7 @@ def saveFits(path: str | Path, model: PersistenceModel) -> None:
     header = fits.Header()
     header["MODEL"] = (model.form.modelName, "persistence model form")
     header["MODELVER"] = (model.form.version, "version of the model form")
-    header["PERSVER"] = (packageVersion(), "obs_pfs version")
+    header["PERSVER"] = packageVersion()
     header["WRITTEN"] = (_now(), "UTC time written")
 
     hdus = [fits.PrimaryHDU(header=header)]
@@ -138,3 +149,54 @@ def loadFits(path: str | Path) -> PersistenceModel:
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
+
+def saveState(path: str | Path, state: PersistenceState) -> None:
+    """Write a `PersistenceState` losslessly and atomically; see the module docs."""
+    header = fits.Header()
+    header["SPECTRO"] = (state.spectrograph, "n camera")
+    # String cards carry no comment: a long value continues over CONTINUE cards,
+    # which a comment would truncate.
+    header["MODELTAG"] = state.modelTag
+    header["DOSETAG"] = state.doseTag
+    if state.checkpoint is not None:
+        header["CHECKPNT"] = state.checkpoint
+    header["STATEMJD"] = (state.mjd, "time valid at (exact: MJD HDU)")
+    header["PERSVER"] = state.obsPfsVersion
+    header["WRITTEN"] = (_now(), "UTC time written")
+
+    trapped = fits.ImageHDU(data=state.trapped, name="TRAPPED")
+    trapped.header["BUNIT"] = "electron"
+    tau = fits.ImageHDU(data=np.asarray(state.tau, dtype=np.float64), name="TAU")
+    mjd = fits.ImageHDU(data=np.array([state.mjd], dtype=np.float64), name="MJD")
+    flags = fits.ImageHDU(data=state.flags, name="FLAGS")
+    visits = fits.BinTableHDU.from_columns(
+        [fits.Column(name="visit", format="K",
+                     array=np.array([v.visit for v in state.visits], dtype=np.int64)),
+         fits.Column(name="source", format="9A",
+                     array=np.array([v.source for v in state.visits], dtype="U9"))],
+        name="VISITS")
+    writeAtomic(fits.HDUList([fits.PrimaryHDU(header=header), trapped, tau, mjd, flags, visits,
+                              provenanceToHdu(state.provenance)]), path)
+
+
+def loadState(path: str | Path) -> PersistenceState:
+    """Read a state written by `saveState`."""
+    with fits.open(path, memmap=False) as hdul:
+        primary = hdul[0].header
+        visitsData = hdul["VISITS"].data
+        visits = [] if visitsData is None else [
+            IntegratedVisit(int(visit), str(source))
+            for visit, source in zip(visitsData["visit"], visitsData["source"])]
+        return PersistenceState(
+            trapped=nativeArray(hdul["TRAPPED"].data),
+            tau=nativeArray(hdul["TAU"].data),
+            mjd=float(nativeArray(hdul["MJD"].data)[0]),
+            spectrograph=int(primary["SPECTRO"]),
+            modelTag=str(primary["MODELTAG"]),
+            doseTag=str(primary["DOSETAG"]),
+            checkpoint=primary.get("CHECKPNT"),
+            visits=visits,
+            flags=nativeArray(hdul["FLAGS"].data),
+            provenance=provenanceFromHdu(hdul["PROVENANCE"]),
+            obsPfsVersion=str(primary["PERSVER"]),
+        )
