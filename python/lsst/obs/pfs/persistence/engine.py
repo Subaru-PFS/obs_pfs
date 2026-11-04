@@ -390,16 +390,18 @@ def _onPixels(function, trapped: np.ndarray, params: Mapping[str, np.ndarray],
 
     Forms are pixel-local, so a pixel gets the same result in a row of
     gathered pixels as in its band, and parameters undefined elsewhere never
-    reach the form.
+    reach the form. A boolean gather leaves any leading axis innermost in
+    memory, which slows the forms several times, so they get C-ordered copies.
 
     Returns
     -------
     trapped : `np.ndarray`
         ``(nClass, use.sum())``.
     """
-    gathered = {name: values[..., use][..., None, :] for name, values in params.items()}
-    rows = [image[use][None, :] for image in images]
-    return function(trapped[:, use][:, None, :], *rows, gathered)[:, 0, :]
+    gathered = {name: np.ascontiguousarray(values[..., use][..., None, :])
+                for name, values in params.items()}
+    rows = [np.ascontiguousarray(image[use][None, :]) for image in images]
+    return function(np.ascontiguousarray(trapped[:, use][:, None, :]), *rows, gathered)[:, 0, :]
 
 
 def _expose(state: PersistenceState, model, event: Exposure, bandRows: int, threads: int) -> None:

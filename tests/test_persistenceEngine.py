@@ -244,6 +244,31 @@ class AdvanceTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(int(unmodelled.sum()), 1)
         self.assertTrue(unmodelled[0, 0])
 
+    def testFormsReceiveCContiguousArrays(self):
+        # Gathering pixels with a boolean mask leaves the class axis innermost; forms run
+        # several times slower on such arrays, so the engine hands them C-ordered copies.
+        seen = []
+
+        class Recording(ModelFormBase):
+            modelName = "TEST_RECORDING"
+            version = 1
+            parameterNames = ("alpha",)
+
+            def illuminate(self, trapped, illumination, duration, params):
+                seen.append((trapped.flags.c_contiguous, illumination.flags.c_contiguous,
+                             params["alpha"].flags.c_contiguous))
+                return linearIlluminate(trapped, self.tau, params["alpha"], illumination, duration)
+
+        alpha = np.random.RandomState(9).uniform(0.0, 0.03, size=(len(TAU),) + SHAPE)
+        form = Recording(TAU, alpha=Parameter(alpha, BlockGrid(1, 1)))
+        mask = np.zeros(SHAPE, dtype=bool)
+        mask[2, 3] = True
+        advance(_state(), PersistenceModel(form=form),
+                [Exposure(visit=1, start=START, duration=30.0, charge=_charge(), source="measured",
+                          mask=mask)], until=START + 30.0/DAY, bandRows=8)
+        self.assertTrue(seen)
+        self.assertTrue(all(all(flags) for flags in seen), seen)
+
     def testResetCallsTheForm(self):
         class Halving(ModelFormBase):
             modelName = "TEST_HALVING"
