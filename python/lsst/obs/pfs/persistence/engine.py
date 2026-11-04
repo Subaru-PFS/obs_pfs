@@ -24,14 +24,16 @@ are linear in the cumulative charge at the reads, so the release image of a
 state over a ramp is ``sum_class trapped * G(column)``, with a kernel ``G``
 (`rampImageKernel`) computed once per ramp.
 
-Everything is pixel-local, so the frame is processed in bands of rows with
-results identical to the whole frame.
+Everything is pixel-local, so the frame is processed in bands of rows, on
+several threads if asked (numpy releases the GIL in the array work), with
+results identical to the whole frame on one thread.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Iterable, Mapping, Optional, Tuple, Union
+from typing import Callable, Iterable, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -289,7 +291,7 @@ Event = Union[Exposure, Idle, Reset, Interrupt]
 
 
 def advance(state: PersistenceState, model, events: Iterable[Event], until: float,
-            bandRows: int = DEFAULT_BAND_ROWS) -> PersistenceState:
+            bandRows: int = DEFAULT_BAND_ROWS, threads: int = 1) -> PersistenceState:
     """Carry a state through events to a later time.
 
     Parameters
@@ -304,6 +306,8 @@ def advance(state: PersistenceState, model, events: Iterable[Event], until: floa
         MJD to carry the state to, after every event.
     bandRows : `int`
         Rows per band; the result does not depend on it.
+    threads : `int`
+        Bands processed at once; the result does not depend on it.
 
     Returns
     -------
@@ -318,18 +322,18 @@ def advance(state: PersistenceState, model, events: Iterable[Event], until: floa
     ordered = sorted(events, key=lambda event: event.time)
     if ordered and ordered[0].time < state.mjd - _TIME_TOLERANCE:
         raise ValueError(f"an event at MJD {ordered[0].time} precedes the state at {state.mjd}")
-    if bandRows < 1:
-        raise ValueError(f"bandRows must be positive, got {bandRows}")
+    if bandRows < 1 or threads < 1:
+        raise ValueError(f"bandRows and threads must be positive, got {bandRows}, {threads}")
 
     out = state.copy()
     for event in ordered:
         _decayTo(out, event.time)
         if isinstance(event, Exposure):
-            _expose(out, model, event, bandRows)
+            _expose(out, model, event, bandRows, threads)
         elif isinstance(event, Idle):
             _decayTo(out, event.start + event.duration/SECONDS_PER_DAY)
         elif isinstance(event, Reset):
-            _reset(out, model, event, bandRows)
+            _reset(out, model, event, bandRows, threads)
         elif isinstance(event, Interrupt):
             _interrupt(out, event)
         else:
@@ -341,6 +345,18 @@ def advance(state: PersistenceState, model, events: Iterable[Event], until: floa
 def _bands(height: int, bandRows: int) -> Iterable[slice]:
     for start in range(0, height, bandRows):
         yield slice(start, min(start + bandRows, height))
+
+
+def _forBands(height: int, bandRows: int, threads: int, work: Callable[[slice], None]) -> None:
+    """``work`` on every band of rows; bands touch disjoint rows, so any order is safe."""
+    bands = list(_bands(height, bandRows))
+    if threads == 1 or len(bands) == 1:
+        for rows in bands:
+            work(rows)
+        return
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for _ in pool.map(work, bands):
+            pass
 
 
 def _decayFactor(tau: np.ndarray, dt: float) -> np.ndarray:
@@ -386,7 +402,7 @@ def _onPixels(function, trapped: np.ndarray, params: Mapping[str, np.ndarray],
     return function(trapped[:, use][:, None, :], *rows, gathered)[:, 0, :]
 
 
-def _expose(state: PersistenceState, model, event: Exposure, bandRows: int) -> None:
+def _expose(state: PersistenceState, model, event: Exposure, bandRows: int, threads: int) -> None:
     form = model.form
     tau = state.tau
     shape = state.shape
@@ -404,7 +420,10 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int) -> N
     toStart = _decayFactor(tau, (event.start - state.mjd)*SECONDS_PER_DAY)
     overExposure = _decayFactor(tau, event.duration)
 
-    for rows in _bands(shape[0], bandRows):
+    def illuminate(t, light, p):
+        return form.illuminate(t, light, event.duration, p)
+
+    def work(rows: slice) -> None:
         trapped = np.asarray(state.trapped[:, rows], dtype=float)
         illumination = np.asarray(event.charge[rows], dtype=float)
         if kernel is not None:
@@ -421,8 +440,6 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int) -> N
 
         result = trapped*overExposure
         if use.any():
-            def illuminate(t, light, p):
-                return form.illuminate(t, light, event.duration, p)
             result[:, use] = _onPixels(illuminate, trapped, params, use, illumination)
         state.trapped[:, rows] = result
         flags = state.flags[rows]
@@ -430,26 +447,30 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int) -> N
         flags[masked] |= FLAG_DOSE_MASKED
         flags[unmodelled] |= FLAG_UNMODELLED
 
+    _forBands(shape[0], bandRows, threads, work)
     state.mjd = end
     state.visits.append(IntegratedVisit(event.visit, event.source))
 
 
-def _reset(state: PersistenceState, model, event: Reset, bandRows: int) -> None:
+def _reset(state: PersistenceState, model, event: Reset, bandRows: int, threads: int) -> None:
     form = model.form
     # The base form's reset is the identity; skip the parameter expansion.
     if type(form).reset is ModelFormBase.reset:
         return
     shape = state.shape
-    for rows in _bands(shape[0], bandRows):
+
+    def reset(t, p):
+        return form.reset(t, event.kind, p)
+
+    def work(rows: slice) -> None:
         trapped = np.asarray(state.trapped[:, rows], dtype=float)
         params = expandParameters(form.parameters, shape, rows)
         use = ~_unmodelled(model, params, rows, shape)
-
         if use.any():
-            def reset(t, p):
-                return form.reset(t, event.kind, p)
             trapped[:, use] = _onPixels(reset, trapped, params, use)
         state.trapped[:, rows] = trapped
+
+    _forBands(shape[0], bandRows, threads, work)
 
 
 def _interrupt(state: PersistenceState, event: Interrupt) -> None:

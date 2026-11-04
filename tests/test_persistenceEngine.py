@@ -314,6 +314,23 @@ class AdvanceTestCase(lsst.utils.tests.TestCase):
         banded = advance(_state(), model, events, until=START + 3000.0/DAY, bandRows=5)
         np.testing.assert_array_equal(banded.trapped, whole.trapped)
 
+    def testThreadsEqualOneThread(self):
+        grid = BlockGrid(8, 1)
+        alpha = np.random.RandomState(8).uniform(0.0, 0.03,
+                                                 size=(len(TAU),) + grid.unitShape(SHAPE))
+        model = PersistenceModel(form=SumOfExponentials(TAU, alpha=Parameter(alpha, grid)))
+        read0 = START + 300.0/DAY
+        mask = np.zeros(SHAPE, dtype=bool)
+        mask[7, 3] = True
+        events = [Exposure(visit=1, start=START, duration=30.0, charge=_charge(1), source="measured",
+                           mask=mask),
+                  Exposure(visit=2, start=read0 + 2*FRAME/DAY, duration=900.0, charge=_charge(2),
+                           source="measured", ramp=_ramp(read0, nRead=131))]
+        one = advance(_state(), model, events, until=START + 3000.0/DAY, bandRows=3, threads=1)
+        many = advance(_state(), model, events, until=START + 3000.0/DAY, bandRows=3, threads=4)
+        np.testing.assert_array_equal(many.trapped, one.trapped)
+        np.testing.assert_array_equal(many.flags, one.flags)
+
     def testInputStateIsNotModified(self):
         state = _state()
         before = state.trapped.copy()

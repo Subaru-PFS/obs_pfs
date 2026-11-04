@@ -50,6 +50,10 @@ class PersistenceConfig(pexConfig.Config):
         dtype=int, default=DEFAULT_BAND_ROWS, min=1,
         doc="Rows per band when carrying a state forward; does not change the result.",
     )
+    threads = pexConfig.RangeField(
+        dtype=int, default=1, min=1,
+        doc="Bands carried forward at once; does not change the result.",
+    )
     correctBandRows = pexConfig.RangeField(
         dtype=int, default=16, min=1,
         doc="Rows per band when correcting a cube (a band holds nClass x rows x W x reads "
@@ -118,7 +122,8 @@ class PersistenceTask(Task):
     def advance(self, state: PersistenceState, model, events: Iterable[Event],
                 until: float) -> PersistenceState:
         """Carry ``state`` through ``events`` to ``until``; see `engine.advance`."""
-        return advance(state, model, events, until, bandRows=self.config.bandRows)
+        return advance(state, model, events, until, bandRows=self.config.bandRows,
+                       threads=self.config.threads)
 
     def predict(self, state: PersistenceState, model, readTimes: np.ndarray) -> np.ndarray:
         """Cumulative release in the dark from ``state.mjd`` to each read time.
