@@ -23,10 +23,12 @@ import numpy as np
 
 from ..grids import Parameter
 from .base import ModelFormBase, linearIlluminate
+from .registry import registerModel
 
 __all__ = ("PowerLaw",)
 
 
+@registerModel
 class PowerLaw(ModelFormBase):
     """Capture shared across a tau grid as a power law.
 

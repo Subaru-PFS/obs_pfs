@@ -1,41 +1,48 @@
-"""Persistence model forms, looked up by the name in the model file's ``MODEL`` card."""
+"""Persistence model forms, looked up by the name in the model file's ``MODEL`` card.
+
+A plugin is one module (or subpackage) of this package that registers its
+forms with `registerModel` when imported. Every public module here is
+imported with the package, so adding a plugin needs no edit to common code.
+"""
 
 from __future__ import annotations
 
-from typing import Dict, Type
+import importlib
+import pkgutil
+from typing import Iterable, List
 
+from .registry import MODEL_REGISTRY, registerModel
 from .base import (SHARED_TAU, ModelFormBase, PersistenceModelForm, checkTau,
                    linearIlluminate)
 
 __all__ = ("SHARED_TAU", "PersistenceModelForm", "ModelFormBase", "checkTau",
-           "linearIlluminate", "MODEL_REGISTRY", "registerModel", "SumOfExponentials",
-           "PowerLaw")
-
-#: Model name -> class, populated by :func:`registerModel` at import time.
-MODEL_REGISTRY: Dict[str, Type[PersistenceModelForm]] = {}
+           "linearIlluminate", "MODEL_REGISTRY", "registerModel", "importPlugins",
+           "SumOfExponentials", "PowerLaw")
 
 
-def registerModel(cls: Type[PersistenceModelForm]) -> Type[PersistenceModelForm]:
-    """Register a model form under its ``modelName``.
+def importPlugins(packageName: str, path: Iterable[str]) -> List[str]:
+    """Import every public module of a package, so its forms register.
 
-    Returns the class, so it can be used as a decorator.
+    Parameters
+    ----------
+    packageName : `str`
+        The package's import name.
+    path : iterable of `str`
+        The package's ``__path__``.
 
-    Raises
-    ------
-    ValueError
-        If the name is already registered: replacing a registered form would
-        make an existing file decode as a different model.
+    Returns
+    -------
+    names : `list` [`str`]
+        The modules imported, sorted; those starting with ``_`` are skipped.
     """
-    name = cls.modelName
-    existing = MODEL_REGISTRY.get(name)
-    if existing is not None:
-        raise ValueError(f"model name {name!r} is already registered to {existing!r}")
-    MODEL_REGISTRY[name] = cls
-    return cls
+    names = sorted(f"{packageName}.{info.name}" for info in pkgutil.iter_modules(list(path))
+                   if not info.name.startswith("_"))
+    for name in names:
+        importlib.import_module(name)
+    return names
 
+
+importPlugins(__name__, __path__)
 
 from .sumOfExponentials import SumOfExponentials  # noqa: E402
 from .powerLaw import PowerLaw  # noqa: E402
-
-registerModel(SumOfExponentials)
-registerModel(PowerLaw)

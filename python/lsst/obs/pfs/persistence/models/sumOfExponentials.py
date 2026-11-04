@@ -21,10 +21,12 @@ import numpy as np
 
 from ..grids import Parameter
 from .base import ModelFormBase, linearIlluminate
+from .registry import registerModel
 
 __all__ = ("SumOfExponentials",)
 
 
+@registerModel
 class SumOfExponentials(ModelFormBase):
     """Capture linear in illumination, release exponential in time.
 
