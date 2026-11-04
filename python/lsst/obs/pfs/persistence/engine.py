@@ -57,8 +57,9 @@ FLAG_DOSE_INVALID = 4
 #: How ISR forms an image from a ramp's reads.
 ESTIMATORS = ("utr", "cds")
 
-#: Rows per band unless the caller says otherwise.
-DEFAULT_BAND_ROWS = 256
+#: Rows per band unless the caller says otherwise: small bands stay in cache (16 rows
+#: is ~2x faster than 256 for both SUMEXP and TRAP).
+DEFAULT_BAND_ROWS = 16
 
 #: Events may precede the state by this much (days) and still count as at
 #: its time: float MJDs carry ~1 us of absolute precision.
