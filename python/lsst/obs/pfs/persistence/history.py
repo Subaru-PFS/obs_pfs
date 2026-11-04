@@ -21,7 +21,8 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from .state import TrapState
+from .grids import expandParameters
+from .state import SECONDS_PER_DAY, TrapState
 
 __all__ = ("Stimulus", "integrateHistory")
 
@@ -48,8 +49,7 @@ class Stimulus:
 
 
 def integrateHistory(
-    model,
-    alpha: np.ndarray,
+    form,
     history: Sequence[Stimulus],
     targetMjd: float,
     maxRate: Optional[float] = None,
@@ -58,10 +58,9 @@ def integrateHistory(
 
     Parameters
     ----------
-    model : `DecayModel`
-        Model form, supplying the time constants and the capture law.
-    alpha : `np.ndarray`
-        Capture coefficients, ``(nComponents,)`` or ``(nComponents, H, W)``.
+    form : `~lsst.obs.pfs.persistence.models.PersistenceModelForm`
+        Model form, supplying the time constants, the update during
+        illumination and its parameters.
     history : sequence of `Stimulus`
         The exposures preceding the target, in any order; sorted here.
     targetMjd : `float`
@@ -94,25 +93,27 @@ def integrateHistory(
             f"MJD {targetMjd}; the earliest is {min(late)}"
         )
 
-    tau = np.asarray(model.tau, dtype=float)
+    tau = np.asarray(form.tau, dtype=float)
+    shape = ordered[0].charge.shape
     state = TrapState(
-        trapped=np.zeros((len(tau),) + ordered[0].charge.shape, dtype=float),
+        trapped=np.zeros((len(tau),) + shape, dtype=float),
         tau=tau,
         mjd=ordered[0].mjd,
     )
+    params = expandParameters(form.parameters, shape)
 
     for item in ordered:
         state.idleTo(item.mjd)
         if item.duration <= 0.0:
             continue
-        rate = np.asarray(item.charge, dtype=float)/item.duration
-        bad = ~np.isfinite(rate) | (rate < 0.0)
+        charge = np.asarray(item.charge, dtype=float)
+        bad = ~np.isfinite(charge) | (charge < 0.0)
         if maxRate is not None:
-            bad |= rate > maxRate
+            bad |= charge > maxRate*item.duration
         if bad.any():
-            rate = np.where(bad, 0.0, rate)
-        capture = model.captureRate(alpha, rate, trapped=state.trapped)
-        state.idle(item.duration, capture=capture)
+            charge = np.where(bad, 0.0, charge)
+        state.trapped = form.illuminate(state.trapped, charge, item.duration, params)
+        state.mjd += item.duration/SECONDS_PER_DAY
 
     state.idleTo(targetMjd)
     return state

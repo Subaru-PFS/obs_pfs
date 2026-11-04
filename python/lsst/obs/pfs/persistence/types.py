@@ -1,4 +1,4 @@
-"""The fitted persistence model: coefficients, coverage, and diagnostics."""
+"""The persistence model of one detector: a plugin form plus the engine's own fields."""
 
 from __future__ import annotations
 
@@ -7,109 +7,69 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from .grids import Parameter
+
 __all__ = ("PersistenceModel",)
 
 
 @dataclass
 class PersistenceModel:
-    """A fitted persistence correction for one detector.
+    """A persistence model for one detector, as its model file holds it.
 
-    Produced by :mod:`~lsst.obs.pfs.persistence.fit`, persisted by
-    :mod:`~lsst.obs.pfs.persistence.io`, and consumed by
-    :mod:`~lsst.obs.pfs.persistence.apply`.
-
-    Coefficients are **either** a single set of scalars shared by the whole
-    detector **or** a per-pixel plane per component, and both forms behave
-    identically everywhere else. That is not generality for its own sake: full
-    illumination of the detector is not available. The fibers light a small
-    part of it at a time, and area is filled in over separate defocused and
-    dithered epochs, so coverage accumulates. Starting global and upgrading
-    coefficients to planes as coverage arrives has to work without a change of
-    file format or of anything downstream.
+    The form owns its parameters and their serialisation; the fields here are
+    the engine's.
 
     Attributes
     ----------
-    model : `DecayModel`
-        The model form — an instance of a class in
-        ``models.MODEL_REGISTRY``. Carries the time constants and the capture
-        law. Typed loosely to avoid an import cycle; duck-typed at runtime.
-    alpha : `np.ndarray`
-        Capture coefficients, dimensionless. ``(nComponents,)`` for a global
-        fit or ``(nComponents, H, W)`` for a per-pixel one.
-    weight : `np.ndarray`
-        Same shape as ``alpha``. Accumulated illumination weight behind each
-        coefficient — how much the data actually constrained it. This is what
-        makes it possible to tell a measured coefficient from an inherited
-        default, so it is not optional.
+    form : `~lsst.obs.pfs.persistence.models.PersistenceModelForm`
+        The model plugin, with its parameters on their grids.
+    weight : `~lsst.obs.pfs.persistence.grids.Parameter`, optional
+        Coverage weight: how much data constrained the parameters, on any
+        grid. Tells a measured coefficient from an inherited default.
     badPixelMask : `np.ndarray`, optional
-        ``(H, W)`` uint8. `None` for a global fit, which has no pixel axes.
-    frozen : `np.ndarray`
-        ``(nComponents,)`` bool. True where the data could not constrain the
-        component and its coefficient was held rather than fitted. Recording
-        this beats returning a number that looks fitted and is not.
-    diagnostics : `dict`
-        Scalar fit-quality summary, round-tripped through the FITS header.
+        ``(H, W)`` uint8, nonzero where the model must not be applied.
+    frozen : `dict` [`str`, `np.ndarray`]
+        Per parameter name, bool shaped like that parameter's values: True
+        where the value was held rather than fitted.
+    provenance : `dict` [`str`, `object`]
+        JSON-serialisable record of where the parameters came from (fit sets,
+        fitter version, date).
     """
 
-    model: Any
-    alpha: np.ndarray
-    weight: np.ndarray
+    form: Any
+    weight: Optional[Parameter] = None
     badPixelMask: Optional[np.ndarray] = None
-    frozen: np.ndarray = None  # type: ignore[assignment]
-    diagnostics: Dict[str, Any] = field(default_factory=dict)
+    frozen: Dict[str, np.ndarray] = field(default_factory=dict)
+    provenance: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.alpha = np.asarray(self.alpha, dtype=np.float32)
-        self.weight = np.asarray(self.weight, dtype=np.float32)
-
-        # Ask the model how many coefficients it takes: a constrained form
-        # spans the tau grid with fewer parameters than it has components.
-        nParameters = getattr(self.model, "nParameters", len(self.model.tau))
-        if self.alpha.shape[0] != nParameters:
-            raise ValueError(
-                f"{type(self.model).__name__} takes {nParameters} coefficients "
-                f"but alpha has {self.alpha.shape[0]}"
-            )
-        if self.weight.shape != self.alpha.shape:
-            raise ValueError(
-                f"weight shape {self.weight.shape} does not match alpha {self.alpha.shape}"
-            )
-        if self.alpha.ndim not in (1, 3):
-            raise ValueError(
-                f"alpha must be (nComponents,) or (nComponents, H, W), got {self.alpha.shape}"
-            )
-
-        if self.frozen is None:
-            self.frozen = np.zeros(nParameters, dtype=bool)
-        else:
-            self.frozen = np.asarray(self.frozen, dtype=bool)
-            if self.frozen.shape != (nParameters,):
-                raise ValueError(
-                    f"frozen must be ({nParameters},), got {self.frozen.shape}"
-                )
-
+        if self.weight is not None and not isinstance(self.weight, Parameter):
+            raise TypeError(f"weight must be a Parameter, got {type(self.weight)}")
         if self.badPixelMask is not None:
             self.badPixelMask = np.asarray(self.badPixelMask, dtype=np.uint8)
-            if self.isPerPixel and self.badPixelMask.shape != self.alpha.shape[1:]:
-                raise ValueError(
-                    f"badPixelMask shape {self.badPixelMask.shape} does not match "
-                    f"the coefficient planes {self.alpha.shape[1:]}"
-                )
+            if self.badPixelMask.ndim != 2:
+                raise ValueError(f"badPixelMask must be (H, W), got {self.badPixelMask.shape}")
+        frozen = {}
+        for name, flags in self.frozen.items():
+            if name not in self.form.parameters:
+                raise ValueError(f"frozen flags for {name!r}, which {self.modelName} does not have")
+            flags = np.asarray(flags, dtype=bool)
+            shape = self.form.parameters[name].values.shape
+            if flags.shape != shape:
+                raise ValueError(f"frozen flags for {name!r} are {flags.shape}, "
+                                 f"its values {shape}")
+            frozen[name] = flags
+        self.frozen = frozen
 
     @property
-    def isPerPixel(self) -> bool:
-        """Whether coefficients vary across the detector (`bool`)."""
-        return self.alpha.ndim == 3
-
-    @property
-    def nComponents(self) -> int:
-        """Number of trap populations (`int`)."""
-        return self.alpha.shape[0]
+    def modelName(self) -> str:
+        """The form's name, the ``MODEL`` card (`str`)."""
+        return self.form.modelName
 
     @property
     def tau(self) -> np.ndarray:
-        """Time constants in seconds (`np.ndarray`)."""
-        return self.model.tau
+        """Time constants of the form's trap classes, s (`np.ndarray`)."""
+        return self.form.tau
 
     @classmethod
     def readFits(cls, path: str) -> "PersistenceModel":

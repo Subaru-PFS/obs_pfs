@@ -39,6 +39,7 @@ import numpy as np
 from lsst.daf.butler import Butler
 
 from lsst.obs.pfs.persistence.fit import alphaFromTrapped, fitTrapped
+from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
 from lsst.obs.pfs.persistence.models.sumOfExponentials import SumOfExponentials
 from lsst.obs.pfs.persistence.types import PersistenceModel
 from lsst.obs.pfs.persistence.io import saveFits
@@ -263,12 +264,12 @@ def fitDetector(butler, args, spectrograph, log):
         f"alpha={np.array2string(alpha, precision=5)} "
         f"residualRms={result.residualRms:.4g} cond={result.conditionNumber:.3g}")
 
+    detectorGrid = BlockGrid(4096, 4096)  # one value for the whole H4
     model = PersistenceModel(
-        model=SumOfExponentials(tau=tau),
-        alpha=alpha,
-        weight=np.full(len(tau), float(nIlluminated)),
-        frozen=result.frozen,
-        diagnostics={
+        form=SumOfExponentials(tau, alpha=Parameter(alpha.reshape(-1, 1, 1), detectorGrid)),
+        weight=Parameter(np.full((len(tau), 1, 1), float(nIlluminated)), detectorGrid),
+        frozen={"alpha": np.asarray(result.frozen, dtype=bool).reshape(-1, 1, 1)},
+        provenance={
             "residualRms": float(result.residualRms),
             "condNumber": float(result.conditionNumber),
             "nPoints": int(result.nPoints),

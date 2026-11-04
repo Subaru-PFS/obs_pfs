@@ -221,14 +221,14 @@ class PersistenceStateTask(pipeBase.PipelineTask):
 
         tau = np.asarray(persistenceModel.tau, dtype=float)
         state = integrateHistory(
-            persistenceModel.model, persistenceModel.alpha, stimuli,
+            persistenceModel.form, stimuli,
             targetVisit.timespan.begin.utc.mjd, maxRate=self.config.maxRate)
 
         metadata = {
             "PERSMJD": state.mjd,
             "PERSNCMP": len(tau),
             "PERSNVIS": len(stimuli),
-            "PERSMODL": persistenceModel.model.modelName,
+            "PERSMODL": persistenceModel.modelName,
         }
         for i, value in enumerate(tau):
             metadata[f"PERSTAU{i + 1}"] = float(value)

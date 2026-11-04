@@ -1,19 +1,21 @@
-"""Persistence model forms, looked up by the name in the FITS ``MODEL`` card."""
+"""Persistence model forms, looked up by the name in the model file's ``MODEL`` card."""
 
 from __future__ import annotations
 
 from typing import Dict, Type
 
-from .base import DecayModel
+from .base import (SHARED_TAU, ModelFormBase, PersistenceModelForm, checkTau,
+                   linearIlluminate)
 
-__all__ = ("DecayModel", "MODEL_REGISTRY", "registerModel", "SumOfExponentials",
+__all__ = ("SHARED_TAU", "PersistenceModelForm", "ModelFormBase", "checkTau",
+           "linearIlluminate", "MODEL_REGISTRY", "registerModel", "SumOfExponentials",
            "PowerLaw")
 
 #: Model name -> class, populated by :func:`registerModel` at import time.
-MODEL_REGISTRY: Dict[str, Type[DecayModel]] = {}
+MODEL_REGISTRY: Dict[str, Type[PersistenceModelForm]] = {}
 
 
-def registerModel(cls: Type[DecayModel]) -> Type[DecayModel]:
+def registerModel(cls: Type[PersistenceModelForm]) -> Type[PersistenceModelForm]:
     """Register a model form under its ``modelName``.
 
     Returns the class, so it can be used as a decorator.
@@ -21,16 +23,13 @@ def registerModel(cls: Type[DecayModel]) -> Type[DecayModel]:
     Raises
     ------
     ValueError
-        If the name is already taken. Replacing a registered form silently
-        would make an existing file decode as a different model, which is
-        worse than refusing to import.
+        If the name is already registered: replacing a registered form would
+        make an existing file decode as a different model.
     """
     name = cls.modelName
     existing = MODEL_REGISTRY.get(name)
-    if existing is not None and existing is not cls:
+    if existing is not None:
         raise ValueError(f"model name {name!r} is already registered to {existing!r}")
-    if existing is cls:
-        raise ValueError(f"model {cls!r} is already registered under {name!r}")
     MODEL_REGISTRY[name] = cls
     return cls
 

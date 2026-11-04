@@ -1,24 +1,40 @@
-"""FITS persistence for `PersistenceModel` objects."""
+"""FITS files for persistence models, and helpers shared with the state files.
+
+A model file's layout:
+
+- **PRIMARY** (header only): ``MODEL`` (the form's name, looked up in
+  `MODEL_REGISTRY` on read), ``MODELVER`` (the form's version, which must
+  match), ``PERSVER`` (obs_pfs version) and ``WRITTEN`` (UTC).
+- the form's own HDUs (``toFitsHdus``), e.g. ``TAU`` and one per parameter;
+- ``WEIGHT`` (on its grid, label maps ``WLABELS...``), ``FROZEN_<NAME>``
+  per parameter, ``BPMASK`` (uint8, per pixel), each only when present;
+- ``PROVENANCE``: a key/value table, values JSON.
+
+Arrays are written at their own dtype, so a round trip is bit-for-bit. Files
+are written atomically: to ``.<name>`` in the same directory, then renamed.
+"""
 
 from __future__ import annotations
 
 import datetime as _dt
+import json
+import os
 from pathlib import Path
+from typing import Any, Dict, Mapping
 
 import numpy as np
 from astropy.io import fits
 
+from .grids import nativeArray, parametersFromHdus, parametersToHdus
 from .models import MODEL_REGISTRY
 from .types import PersistenceModel
 
-__all__ = ("saveFits", "loadFits", "isPersistenceFile")
-
-#: PRIMARY cards that are structure or provenance, not diagnostics.
-_RESERVED = {"SIMPLE", "BITPIX", "NAXIS", "EXTEND", "MODEL", "FITDATE",
-             "PERSVER", "PERPIXEL"}
+__all__ = ("saveFits", "loadFits", "writeAtomic", "provenanceToHdu", "provenanceFromHdu",
+           "packageVersion")
 
 
-def _packageVersion() -> str:
+def packageVersion() -> str:
+    """The obs_pfs version, or "unknown" outside a built package."""
     try:
         from lsst.obs.pfs.version import __version__
         return __version__
@@ -26,71 +42,64 @@ def _packageVersion() -> str:
         return "unknown"
 
 
-def isPersistenceFile(path: str | Path) -> bool:
-    """Whether ``path`` looks like a file written by :func:`saveFits`."""
-    try:
-        with fits.open(path, memmap=False) as hdul:
-            model = hdul[0].header.get("MODEL")
-    except (OSError, fits.verify.VerifyError):
-        return False
-    return isinstance(model, str) and model in MODEL_REGISTRY
+def writeAtomic(hdus: fits.HDUList, path: str | Path) -> None:
+    """Write ``hdus`` to ``path`` via a hidden file in the same directory.
 
-
-def saveFits(path: str | Path, correction: PersistenceModel) -> None:
-    """Write a `PersistenceModel` to a FITS file.
-
-    Layout:
-
-    - **PRIMARY** (header-only): ``MODEL`` (the form's name, used to look the
-      class up on read), ``FITDATE``, ``PERSVER``, ``PERPIXEL``, and the
-      scalar ``diagnostics`` entries. Keys longer than 8 characters become
-      HIERARCH cards which preserve them verbatim; shorter keys are uppercased
-      by FITS, so the original is kept in the card comment.
-    - **Model HDUs** contributed by ``model.toFitsHdus`` — ``TAU`` for the sum
-      of exponentials.
-    - ``ALPHA``, ``WEIGHT``: coefficients and their accumulated illumination
-      weight, ``(nComponents,)`` or ``(nComponents, H, W)``.
-    - ``FROZEN``: per-component flag for coefficients the data could not
-      constrain.
-    - ``BPMASK``: per-pixel bad-pixel flags; omitted for a global fit.
-
-    The file is overwritten unconditionally.
+    A reader never sees a partial file: the data go to ``.<name>`` and are
+    renamed over ``path`` once complete. Every extension gets a checksum.
     """
     path = Path(path)
+    temporary = path.with_name("." + path.name)
+    for hdu in hdus[1:]:
+        hdu.add_checksum()
+    try:
+        hdus.writeto(temporary, overwrite=True)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
+
+def provenanceToHdu(provenance: Mapping[str, Any], name: str = "PROVENANCE") -> fits.BinTableHDU:
+    """A key/value table holding ``provenance``, each value as JSON."""
+    keys = [str(key) for key in provenance]
+    values = [json.dumps(value) for value in provenance.values()]
+    keyWidth = max([len(key) for key in keys] + [1])
+    valueWidth = max([len(value) for value in values] + [1])
+    return fits.BinTableHDU.from_columns(
+        [fits.Column(name="key", format=f"{keyWidth}A", array=np.array(keys, dtype=str)),
+         fits.Column(name="value", format=f"{valueWidth}A", array=np.array(values, dtype=str))],
+        name=name)
+
+
+def provenanceFromHdu(hdu: fits.BinTableHDU) -> Dict[str, Any]:
+    """The mapping `provenanceToHdu` wrote."""
+    if hdu.data is None:
+        return {}
+    return {str(key): json.loads(value) for key, value in zip(hdu.data["key"], hdu.data["value"])}
+
+
+def saveFits(path: str | Path, model: PersistenceModel) -> None:
+    """Write a `PersistenceModel` to a FITS file, atomically; see the module docs."""
     header = fits.Header()
-    header["MODEL"] = (correction.model.modelName, "model form identifier")
-    header["FITDATE"] = (
-        _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-        "ISO-8601 fit timestamp",
-    )
-    header["PERSVER"] = (_packageVersion(), "obs_pfs version")
-    header["PERPIXEL"] = (correction.isPerPixel, "coefficients vary per pixel")
-    for key, value in correction.diagnostics.items():
-        if isinstance(value, (int, float, bool, str)):
-            if len(key) > 8:
-                header["HIERARCH " + key] = (value, "")
-            else:
-                header[key] = (value, key)
+    header["MODEL"] = (model.form.modelName, "persistence model form")
+    header["MODELVER"] = (model.form.version, "version of the model form")
+    header["PERSVER"] = (packageVersion(), "obs_pfs version")
+    header["WRITTEN"] = (_now(), "UTC time written")
 
     hdus = [fits.PrimaryHDU(header=header)]
-    hdus.extend(correction.model.toFitsHdus(correction))
-    hdus.append(fits.ImageHDU(data=np.asarray(correction.alpha, dtype=np.float32),
-                              name="ALPHA"))
-    hdus.append(fits.ImageHDU(data=np.asarray(correction.weight, dtype=np.float32),
-                              name="WEIGHT"))
-    frozenHdu = fits.ImageHDU(data=np.asarray(correction.frozen, dtype=np.uint8),
-                              name="FROZEN")
-    frozenHdu.header["COMMENT"] = "1 where the component was held, not fitted"
-    hdus.append(frozenHdu)
-    if correction.badPixelMask is not None:
-        hdus.append(fits.ImageHDU(data=np.asarray(correction.badPixelMask, dtype=np.uint8),
-                                  name="BPMASK"))
-
-    hdul = fits.HDUList(hdus)
-    for hdu in hdul[1:]:
-        hdu.add_checksum()
-    hdul.writeto(path, overwrite=True)
+    hdus.extend(model.form.toFitsHdus())
+    if model.weight is not None:
+        hdus.extend(parametersToHdus({"weight": model.weight}, labelsPrefix="WLABELS"))
+    for name, flags in model.frozen.items():
+        hdu = fits.ImageHDU(data=np.asarray(flags, dtype=np.uint8), name=f"FROZEN_{name.upper()}")
+        hdu.header["PARNAME"] = (name, "parameter these flags belong to")
+        hdu.header["COMMENT"] = "1 where the value was held, not fitted"
+        hdus.append(hdu)
+    if model.badPixelMask is not None:
+        hdus.append(fits.ImageHDU(data=model.badPixelMask, name="BPMASK"))
+    hdus.append(provenanceToHdu(model.provenance))
+    writeAtomic(fits.HDUList(hdus), path)
 
 
 def loadFits(path: str | Path) -> PersistenceModel:
@@ -99,37 +108,33 @@ def loadFits(path: str | Path) -> PersistenceModel:
     Raises
     ------
     KeyError
-        If the ``MODEL`` card names a form this version does not know. Failing
-        is the right answer: a file written by a later model form cannot be
-        interpreted by guessing.
+        If the ``MODEL`` card names a form this version does not know.
+    ValueError
+        If ``MODELVER`` differs from the registered form's version.
     """
     with fits.open(path, memmap=False) as hdul:
-        primary = hdul[0]
-        modelName = primary.header.get("MODEL")
+        primary = hdul[0].header
+        modelName = primary.get("MODEL")
         if modelName not in MODEL_REGISTRY:
-            raise KeyError(
-                f"{path}: unknown persistence model {modelName!r}; "
-                f"known forms are {sorted(MODEL_REGISTRY)}"
-            )
-        model = MODEL_REGISTRY[modelName].fromFitsHdus(hdul)
+            raise KeyError(f"{path}: unknown persistence model {modelName!r}; "
+                           f"known forms are {sorted(MODEL_REGISTRY)}")
+        cls = MODEL_REGISTRY[modelName]
+        version = primary.get("MODELVER")
+        if version != cls.version:
+            raise ValueError(f"{path}: {modelName} version {version}, but this obs_pfs "
+                             f"reads version {cls.version}")
+        form = cls.fromFitsHdus(hdul)
 
-        alpha = np.asarray(hdul["ALPHA"].data, dtype=np.float32)
-        weight = np.asarray(hdul["WEIGHT"].data, dtype=np.float32)
-        frozen = np.asarray(hdul["FROZEN"].data, dtype=bool)
-        badPixelMask = (np.asarray(hdul["BPMASK"].data, dtype=np.uint8)
-                        if "BPMASK" in hdul else None)
+        weight = parametersFromHdus(hdul, ["weight"])["weight"] if "WEIGHT" in hdul else None
+        frozen = {hdu.header["PARNAME"]: np.asarray(nativeArray(hdu.data), dtype=bool)
+                  for hdu in hdul[1:] if hdu.name.startswith("FROZEN_")}
+        badPixelMask = nativeArray(hdul["BPMASK"].data) if "BPMASK" in hdul else None
+        provenance = provenanceFromHdu(hdul["PROVENANCE"]) if "PROVENANCE" in hdul else {}
 
-        diagnostics: dict = {}
-        for card in primary.header.cards:
-            key = card.keyword
-            if key in _RESERVED or key.startswith("NAXIS") or not key:
-                continue
-            if key == key.upper():
-                if card.comment:
-                    diagnostics[card.comment] = card.value
-            else:
-                diagnostics[key] = card.value
+    return PersistenceModel(form=form, weight=weight, badPixelMask=badPixelMask,
+                            frozen=frozen, provenance=provenance)
 
-    return PersistenceModel(model=model, alpha=alpha, weight=weight,
-                            badPixelMask=badPixelMask, frozen=frozen,
-                            diagnostics=diagnostics)
+
+def _now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+

@@ -27,6 +27,7 @@ import lsst.utils.tests
 
 from lsst.obs.pfs.imageCube import ImageCube
 from lsst.obs.pfs.persistence.apply import predictCube
+from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
 from lsst.obs.pfs.persistence.models.sumOfExponentials import SumOfExponentials
 from lsst.obs.pfs.persistence.state import TrapState
 from lsst.obs.pfs.persistence.types import PersistenceModel
@@ -68,9 +69,8 @@ class _FakeRaw:
 
 
 def _model():
-    return PersistenceModel(model=SumOfExponentials(tau=TAU),
-                            alpha=np.full(len(TAU), 0.01),
-                            weight=np.ones(len(TAU)))
+    alpha = Parameter(np.full((len(TAU), 1, 1), 0.01), BlockGrid(4096, 4096))
+    return PersistenceModel(form=SumOfExponentials(TAU, alpha=alpha))
 
 
 @requireDrpStella

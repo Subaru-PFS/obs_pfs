@@ -14,6 +14,7 @@ import numpy as np
 import lsst.utils.tests
 
 from lsst.obs.pfs.persistence.fit import trappedFromStimulus
+from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
 from lsst.obs.pfs.persistence.history import Stimulus, integrateHistory
 from lsst.obs.pfs.persistence.models.sumOfExponentials import SumOfExponentials
 from lsst.obs.pfs.persistence.state import advance
@@ -25,8 +26,11 @@ START = 60000.0
 DAY = 86400.0
 
 
-def _model():
-    return SumOfExponentials(tau=TAU)
+def _model(alpha=ALPHA):
+    alpha = np.asarray(alpha)
+    if alpha.ndim == 1:
+        return SumOfExponentials(TAU, alpha=Parameter(alpha.reshape(-1, 1, 1), BlockGrid(*SHAPE)))
+    return SumOfExponentials(TAU, alpha=Parameter(alpha, BlockGrid(1, 1)))
 
 
 def _stimulus(rate=200.0, duration=20.0, mjd=START):
@@ -37,7 +41,7 @@ class IntegrateHistoryTestCase(lsst.utils.tests.TestCase):
     def testSingleStimulusMatchesTheClosedForm(self):
         rate, duration = 200.0, 20.0
         target = START + duration/DAY
-        state = integrateHistory(_model(), ALPHA, [_stimulus(rate, duration)], target)
+        state = integrateHistory(_model(), [_stimulus(rate, duration)], target)
         expected = trappedFromStimulus(TAU, ALPHA, rate, duration)
         for index in np.ndindex(SHAPE):
             np.testing.assert_allclose(
@@ -46,7 +50,7 @@ class IntegrateHistoryTestCase(lsst.utils.tests.TestCase):
     def testGapAfterTheStimulusDecaysThePopulation(self):
         rate, duration, gap = 200.0, 20.0, 3600.0
         target = START + (duration + gap)/DAY
-        state = integrateHistory(_model(), ALPHA, [_stimulus(rate, duration)], target)
+        state = integrateHistory(_model(), [_stimulus(rate, duration)], target)
         atStimulusEnd = trappedFromStimulus(TAU, ALPHA, rate, duration)
         expected, _ = advance(atStimulusEnd, TAU, gap)
         for index in np.ndindex(SHAPE):
@@ -55,7 +59,7 @@ class IntegrateHistoryTestCase(lsst.utils.tests.TestCase):
 
     def testStateIsDatedAtTheTarget(self):
         target = START + 7200.0/DAY
-        state = integrateHistory(_model(), ALPHA, [_stimulus()], target)
+        state = integrateHistory(_model(), [_stimulus()], target)
         self.assertAlmostEqual(state.mjd, target, places=10)
 
     def testOrderOfTheInputDoesNotMatter(self):
@@ -63,28 +67,28 @@ class IntegrateHistoryTestCase(lsst.utils.tests.TestCase):
                             charge=np.full(SHAPE, 100.0*(i + 1)))
                    for i in range(4)]
         target = START + 4000.0/DAY
-        ordered = integrateHistory(_model(), ALPHA, history, target)
-        shuffled = integrateHistory(_model(), ALPHA, list(reversed(history)), target)
+        ordered = integrateHistory(_model(), history, target)
+        shuffled = integrateHistory(_model(), list(reversed(history)), target)
         np.testing.assert_allclose(ordered.trapped, shuffled.trapped, rtol=1e-10)
 
     def testTwoStimulusExposuresAccumulate(self):
-        one = integrateHistory(_model(), ALPHA, [_stimulus()], START + 600.0/DAY)
+        one = integrateHistory(_model(), [_stimulus()], START + 600.0/DAY)
         two = integrateHistory(
-            _model(), ALPHA,
+            _model(),
             [_stimulus(), _stimulus(mjd=START + 300.0/DAY)], START + 600.0/DAY)
         self.assertTrue(np.all(two.trapped >= one.trapped))
         self.assertGreater(two.trapped.sum(), one.trapped.sum())
 
     def testDarkHistoryTrapsNothing(self):
         dark = Stimulus(mjd=START, duration=300.0, charge=np.zeros(SHAPE))
-        state = integrateHistory(_model(), ALPHA, [dark], START + 600.0/DAY)
+        state = integrateHistory(_model(), [dark], START + 600.0/DAY)
         np.testing.assert_allclose(state.trapped, 0.0, atol=1e-30)
 
     def testMaxRateClipsRunawayPixels(self):
         charge = np.full(SHAPE, 100.0*20.0)
         charge[0, 0] = 1.0e12          # a cosmic ray, not a stimulus
         history = [Stimulus(mjd=START, duration=20.0, charge=charge)]
-        state = integrateHistory(_model(), ALPHA, history, START + 20.0/DAY,
+        state = integrateHistory(_model(), history, START + 20.0/DAY,
                                  maxRate=1.0e6)
         np.testing.assert_allclose(state.trapped[:, 0, 0], 0.0, atol=1e-30)
         self.assertGreater(state.trapped[:, 1, 1].sum(), 0.0)
@@ -92,33 +96,33 @@ class IntegrateHistoryTestCase(lsst.utils.tests.TestCase):
     def testNegativeChargeIsIgnoredNotTrapped(self):
         charge = np.full(SHAPE, 100.0*20.0)
         charge[0, 0] = -5000.0
-        state = integrateHistory(_model(), ALPHA,
+        state = integrateHistory(_model(),
                                  [Stimulus(mjd=START, duration=20.0, charge=charge)],
                                  START + 20.0/DAY)
         np.testing.assert_allclose(state.trapped[:, 0, 0], 0.0, atol=1e-30)
 
     def testEmptyHistoryIsRejected(self):
         with self.assertRaises(ValueError):
-            integrateHistory(_model(), ALPHA, [], START)
+            integrateHistory(_model(), [], START)
 
     def testHistoryAfterTheTargetIsRejected(self):
         # Silently integrating an exposure that has not happened yet would
         # produce a state for a different moment than the one requested.
         with self.assertRaises(ValueError):
-            integrateHistory(_model(), ALPHA, [_stimulus(mjd=START + 1.0)], START)
+            integrateHistory(_model(), [_stimulus(mjd=START + 1.0)], START)
 
     def testZeroDurationExposuresAreSkipped(self):
         history = [Stimulus(mjd=START, duration=0.0, charge=np.full(SHAPE, 1e5)),
                    _stimulus(mjd=START + 60.0/DAY)]
-        state = integrateHistory(_model(), ALPHA, history, START + 120.0/DAY)
-        reference = integrateHistory(_model(), ALPHA, [_stimulus(mjd=START + 60.0/DAY)],
+        state = integrateHistory(_model(), history, START + 120.0/DAY)
+        reference = integrateHistory(_model(), [_stimulus(mjd=START + 60.0/DAY)],
                                      START + 120.0/DAY)
         np.testing.assert_allclose(state.trapped, reference.trapped, rtol=1e-10)
 
     def testPerPixelAlphaIsHonoured(self):
         alpha = np.broadcast_to(ALPHA[:, None, None], (len(TAU),) + SHAPE).copy()
         alpha[:, 0, 0] = 0.0
-        state = integrateHistory(_model(), alpha, [_stimulus()], START + 20.0/DAY)
+        state = integrateHistory(_model(alpha), [_stimulus()], START + 20.0/DAY)
         np.testing.assert_allclose(state.trapped[:, 0, 0], 0.0, atol=1e-30)
         self.assertGreater(state.trapped[:, 1, 1].sum(), 0.0)
 

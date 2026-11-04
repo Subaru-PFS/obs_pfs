@@ -61,8 +61,8 @@ def predictCube(
         ``(N,)`` seconds from the ramp start to the completion of each read,
         strictly increasing — see `PfsRaw.readTimes`.
     capture : `np.ndarray`, optional
-        ``(nComponents, ...)`` capture rate during this ramp, from the model's
-        ``captureRate``. This is the light the exposure is *itself*
+        ``(nComponents, ...)`` rate charge enters each class during this
+        ramp, e- per second. This is the light the exposure is *itself*
         collecting, some of which is trapped and released again before the
         ramp ends. A second-order effect, and `None` omits it.
 

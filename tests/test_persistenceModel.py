@@ -1,179 +1,142 @@
-"""The persistence model form, its registry, and its FITS round trip.
+"""The persistence model file: a plugin form plus the engine's own fields.
 
-The functional form is not settled, so it is a registered plug-in named by a
-``MODEL`` card rather than something baked into the file layout: a future form
-must be able to read today's files and today's reader must reject a form it
-does not know, loudly.
-
-The coefficient container has to survive the way coverage will actually be
-acquired. Full-field illumination is not available: the fibers light a small
-part of the detector, and area is filled in over separate defocused and
-dithered epochs. So every coefficient is either a single scalar or a per-pixel
-plane, and both forms must round-trip and evaluate identically.
+The PRIMARY ``MODEL`` and ``MODELVER`` cards name the plugin, which reads and
+writes its own HDUs; the engine adds a coverage weight (on a grid), a BAD mask
+(per pixel), frozen flags per parameter, and provenance. A file survives a
+write and read bit-for-bit, and a reader refuses a form or version it does not
+know.
 """
+import os
 import unittest
 
 import numpy as np
+from astropy.io import fits
 
 import lsst.utils.tests
 
-from lsst.obs.pfs.persistence.models import MODEL_REGISTRY, registerModel
-from lsst.obs.pfs.persistence.models.sumOfExponentials import SumOfExponentials
+from lsst.obs.pfs.persistence.grids import BlockGrid, LabelGrid, Parameter
+from lsst.obs.pfs.persistence.models import SHARED_TAU, PowerLaw, SumOfExponentials
 from lsst.obs.pfs.persistence.types import PersistenceModel
 from lsst.obs.pfs.persistence.io import loadFits, saveFits
 
-TAU = np.array([1.0, 10.0, 100.0, 1000.0, 10000.0])
+SHAPE = (64, 32)
 
 
-def _global(alpha=None):
-    model = SumOfExponentials(tau=TAU)
-    if alpha is None:
-        alpha = np.array([0.05, 0.04, 0.03, 0.02, 0.01])
-    return PersistenceModel(
-        model=model,
-        alpha=alpha,
-        weight=np.full(len(TAU), 7.0),
-        badPixelMask=None,
-        diagnostics={"residualRms": 1.25, "nSequences": 1},
-    )
-
-
-def _perPixel(shape=(6, 8)):
+def _sumExp():
     rng = np.random.RandomState(11)
-    model = SumOfExponentials(tau=TAU)
+    grid = BlockGrid(32, 1)
+    alpha = Parameter(rng.uniform(0.0, 0.05, size=(len(SHARED_TAU),) + grid.unitShape(SHAPE)), grid)
+    tiles = BlockGrid(16, 16)
     return PersistenceModel(
-        model=model,
-        alpha=rng.uniform(0.0, 0.1, size=(len(TAU),) + shape),
-        weight=rng.uniform(0.0, 1e4, size=(len(TAU),) + shape),
-        badPixelMask=(rng.uniform(size=shape) < 0.1).astype(np.uint8),
-        diagnostics={"residualRms": 2.5, "nSequences": 3},
+        form=SumOfExponentials(SHARED_TAU, alpha=alpha),
+        weight=Parameter(rng.uniform(0.0, 1e4, size=tiles.unitShape(SHAPE)), tiles),
+        badPixelMask=(rng.uniform(size=SHAPE) < 0.1).astype(np.uint8),
+        frozen={"alpha": rng.uniform(size=alpha.values.shape) < 0.2},
+        provenance={"fitSets": ["x10s_03", "x30s_01"], "fitter": "ladder 1.2",
+                    "date": "2026-11-04", "nPixels": 12345, "chi2": 1.0625},
     )
 
 
-class RegistryTestCase(lsst.utils.tests.TestCase):
-    def testSumOfExponentialsIsRegisteredUnderItsName(self):
-        self.assertIs(MODEL_REGISTRY["SUMEXP"], SumOfExponentials)
-        self.assertEqual(SumOfExponentials.modelName, "SUMEXP")
+def _powerLaw():
+    rng = np.random.RandomState(12)
+    labels = LabelGrid(rng.randint(-1, 4, size=SHAPE).astype(np.int32))
+    weightLabels = LabelGrid(rng.randint(-1, 2, size=SHAPE).astype(np.int32))
+    return PersistenceModel(
+        form=PowerLaw(SHARED_TAU, amplitude=Parameter(rng.uniform(size=4), labels),
+                      index=Parameter(rng.uniform(0.6, 1.4, size=4), labels)),
+        weight=Parameter(rng.uniform(size=2), weightLabels),
+    )
 
-    def testRegisteringADuplicateNameIsRejected(self):
-        # Silently replacing a registered form would make an existing file
-        # decode to a different model.
+
+class ContainerTestCase(lsst.utils.tests.TestCase):
+    def testTauAndNameComeFromTheForm(self):
+        model = _sumExp()
+        np.testing.assert_array_equal(model.tau, SHARED_TAU)
+        self.assertEqual(model.modelName, "SUMEXP")
+
+    def testFrozenForAnUnknownParameterIsRejected(self):
+        model = _sumExp()
         with self.assertRaises(ValueError):
-            registerModel(SumOfExponentials)
+            PersistenceModel(form=model.form, frozen={"beta": np.zeros(3, dtype=bool)})
 
-
-class SumOfExponentialsTestCase(lsst.utils.tests.TestCase):
-    def testCaptureRateIsLinearInIllumination(self):
-        model = SumOfExponentials(tau=TAU)
-        alpha = np.array([0.05, 0.04, 0.03, 0.02, 0.01])
-        one = model.captureRate(alpha, 1.0, trapped=np.zeros(len(TAU)))
-        ten = model.captureRate(alpha, 10.0, trapped=np.zeros(len(TAU)))
-        np.testing.assert_allclose(ten, 10.0*one, rtol=1e-12)
-        np.testing.assert_allclose(one, alpha, rtol=1e-12)
-
-    def testCaptureRateBroadcastsGlobalAlphaOverAnImage(self):
-        model = SumOfExponentials(tau=TAU)
-        alpha = np.array([0.05, 0.04, 0.03, 0.02, 0.01])
-        illumination = np.full((6, 8), 3.0)
-        got = model.captureRate(alpha, illumination, trapped=None)
-        self.assertEqual(got.shape, (len(TAU), 6, 8))
-        for i in range(len(TAU)):
-            np.testing.assert_allclose(got[i], 3.0*alpha[i], rtol=1e-12)
-
-    def testPerPixelAlphaMatchesGlobalWhenUniform(self):
-        model = SumOfExponentials(tau=TAU)
-        alpha = np.array([0.05, 0.04, 0.03, 0.02, 0.01])
-        planes = np.broadcast_to(alpha[:, None, None], (len(TAU), 6, 8)).copy()
-        illumination = np.full((6, 8), 2.5)
-        np.testing.assert_allclose(
-            model.captureRate(planes, illumination, trapped=None),
-            model.captureRate(alpha, illumination, trapped=None), rtol=1e-12)
-
-    def testNoIlluminationCapturesNothing(self):
-        model = SumOfExponentials(tau=TAU)
-        alpha = np.array([0.05, 0.04, 0.03, 0.02, 0.01])
-        np.testing.assert_array_equal(
-            model.captureRate(alpha, 0.0, trapped=None), np.zeros(len(TAU)))
-
-    def testNonPositiveTauRejected(self):
+    def testFrozenMustMatchItsParameter(self):
+        model = _sumExp()
         with self.assertRaises(ValueError):
-            SumOfExponentials(tau=np.array([1.0, 0.0]))
+            PersistenceModel(form=model.form, frozen={"alpha": np.zeros(3, dtype=bool)})
 
-    def testUnsortedTauRejected(self):
-        # Component order is part of the file format: the planes are written
-        # in tau order and read back positionally.
+    def testBadPixelMaskIsAnImage(self):
         with self.assertRaises(ValueError):
-            SumOfExponentials(tau=np.array([10.0, 1.0]))
-
-
-class ShapeTestCase(lsst.utils.tests.TestCase):
-    def testGlobalModelReportsItselfAsSuch(self):
-        self.assertFalse(_global().isPerPixel)
-        self.assertTrue(_perPixel().isPerPixel)
-
-    def testComponentCountMustMatchTau(self):
-        with self.assertRaises(ValueError):
-            PersistenceModel(model=SumOfExponentials(tau=TAU),
-                             alpha=np.zeros(3), weight=np.zeros(3),
-                             badPixelMask=None, diagnostics={})
-
-    def testWeightMustMatchAlpha(self):
-        with self.assertRaises(ValueError):
-            PersistenceModel(model=SumOfExponentials(tau=TAU),
-                             alpha=np.zeros((len(TAU), 4, 4)),
-                             weight=np.zeros(len(TAU)),
-                             badPixelMask=None, diagnostics={})
+            PersistenceModel(form=_sumExp().form, badPixelMask=np.zeros(5, dtype=np.uint8))
 
 
 class RoundTripTestCase(lsst.utils.tests.TestCase):
-    def checkRoundTrip(self, correction):
+    def roundTrip(self, model):
         with lsst.utils.tests.getTempFilePath(".fits") as path:
-            saveFits(path, correction)
-            got = loadFits(path)
+            saveFits(path, model)
+            return loadFits(path)
 
-        self.assertEqual(type(got.model), type(correction.model))
-        np.testing.assert_allclose(got.model.tau, correction.model.tau, rtol=1e-12)
-        np.testing.assert_allclose(got.alpha, correction.alpha, rtol=1e-6)
-        np.testing.assert_allclose(got.weight, correction.weight, rtol=1e-6)
-        self.assertEqual(got.isPerPixel, correction.isPerPixel)
-        if correction.badPixelMask is None:
+    def checkEqual(self, got, model):
+        self.assertIs(type(got.form), type(model.form))
+        np.testing.assert_array_equal(got.tau, model.tau)
+        for name, parameter in model.form.parameters.items():
+            with self.subTest(parameter=name):
+                self.assertEqual(got.form.parameters[name].values.dtype, parameter.values.dtype)
+                np.testing.assert_array_equal(got.form.parameters[name].values, parameter.values)
+                self.assertEqual(got.form.parameters[name].grid, parameter.grid)
+        if model.weight is None:
+            self.assertIsNone(got.weight)
+        else:
+            np.testing.assert_array_equal(got.weight.values, model.weight.values)
+            self.assertEqual(got.weight.grid, model.weight.grid)
+        if model.badPixelMask is None:
             self.assertIsNone(got.badPixelMask)
         else:
-            np.testing.assert_array_equal(got.badPixelMask, correction.badPixelMask)
-        for key, value in correction.diagnostics.items():
-            self.assertAlmostEqual(float(got.diagnostics[key]), float(value), places=5)
-        return got
+            np.testing.assert_array_equal(got.badPixelMask, model.badPixelMask)
+        self.assertEqual(set(got.frozen), set(model.frozen))
+        for name, frozen in model.frozen.items():
+            np.testing.assert_array_equal(got.frozen[name], frozen)
+        self.assertEqual(got.provenance, model.provenance)
 
-    def testGlobalCoefficients(self):
-        self.checkRoundTrip(_global())
+    def testSumOfExponentialsBitForBit(self):
+        model = _sumExp()
+        self.checkEqual(self.roundTrip(model), model)
 
-    def testPerPixelCoefficients(self):
-        self.checkRoundTrip(_perPixel())
-
-    def testFrozenComponentsSurvive(self):
-        # A component the data could not constrain is recorded as frozen
-        # rather than silently carrying a fitted-looking number.
-        correction = _global()
-        correction.frozen[0] = True
-        got = self.checkRoundTrip(correction)
-        np.testing.assert_array_equal(got.frozen, correction.frozen)
+    def testLabelGridsOfTheFormAndTheWeightStayApart(self):
+        model = _powerLaw()
+        self.checkEqual(self.roundTrip(model), model)
 
     def testStorageClassAdaptersAgreeWithTheFunctions(self):
         # The butler reaches the file through these, not through io directly.
-        correction = _perPixel()
+        model = _sumExp()
         with lsst.utils.tests.getTempFilePath(".fits") as path:
-            correction.writeFits(path)
+            model.writeFits(path)
             got = PersistenceModel.readFits(path)
-        np.testing.assert_allclose(got.alpha, correction.alpha, rtol=1e-6)
+        self.checkEqual(got, model)
+
+    def testWriteIsAtomic(self):
+        model = _sumExp()
+        with lsst.utils.tests.getTempFilePath(".fits") as path:
+            with open(path, "w") as fd:
+                fd.write("an older file")
+            saveFits(path, model)
+            directory, name = os.path.split(path)
+            self.assertFalse(os.path.exists(os.path.join(directory, "." + name)))
+            self.checkEqual(loadFits(path), model)
 
     def testUnknownModelNameIsRejected(self):
-        from astropy.io import fits
-        correction = _global()
         with lsst.utils.tests.getTempFilePath(".fits") as path:
-            saveFits(path, correction)
+            saveFits(path, _sumExp())
             with fits.open(path, mode="update") as hdus:
                 hdus[0].header["MODEL"] = "NO_SUCH_MODEL"
             with self.assertRaises(KeyError):
+                loadFits(path)
+
+    def testOtherVersionIsRejected(self):
+        with lsst.utils.tests.getTempFilePath(".fits") as path:
+            saveFits(path, _sumExp())
+            with fits.open(path, mode="update") as hdus:
+                hdus[0].header["MODELVER"] = 99
+            with self.assertRaises(ValueError):
                 loadFits(path)
 
 
