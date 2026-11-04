@@ -45,7 +45,9 @@ __all__ = ("FLAG_DOSE_MASKED", "FLAG_UNMODELLED", "FLAG_DOSE_INVALID", "ESTIMATO
 
 #: State flag: a dose pixel was masked (BAD, SAT, CR), so it was not illuminated.
 FLAG_DOSE_MASKED = 1
-#: State flag: the model has no parameters or is BAD here, so it was not illuminated.
+#: State flag: a model parameter is NaN (no value, e.g. a `LabelGrid` pixel in no
+#: group) or the model is BAD here, so it was not illuminated. Infinite values are
+#: values (e.g. no saturation).
 FLAG_UNMODELLED = 2
 #: State flag: a dose pixel was not finite, so it was not illuminated.
 FLAG_DOSE_INVALID = 4
@@ -357,11 +359,10 @@ def _decayTo(state: PersistenceState, mjd: float) -> None:
 
 def _unmodelled(model, params: Mapping[str, np.ndarray], rows: slice, shape: Tuple[int, int]
                 ) -> np.ndarray:
-    """``(nRows, W)`` True where the model has no usable parameters."""
+    """``(nRows, W)`` True where a parameter has no value (NaN) or the model is BAD."""
     bad = np.zeros((rows.stop - rows.start, shape[1]), dtype=bool)
     for values in params.values():
-        finite = np.isfinite(values)
-        bad |= ~finite.reshape((-1,) + bad.shape).all(axis=0)
+        bad |= np.isnan(values).reshape((-1,) + bad.shape).any(axis=0)
     if model.badPixelMask is not None:
         bad |= model.badPixelMask[rows] != 0
     return bad

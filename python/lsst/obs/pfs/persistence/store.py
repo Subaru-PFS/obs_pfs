@@ -98,9 +98,21 @@ class PersistenceStore:
 
     # Models
 
-    def writeModel(self, model: PersistenceModel, modelTag: str, spectrograph: int) -> Path:
-        """Write a detector's model; returns its path."""
+    def writeModel(self, model: PersistenceModel, modelTag: str, spectrograph: int,
+                   overwrite: bool = False) -> Path:
+        """Write a detector's model; returns its path.
+
+        A model tag names one parameter version, so an existing file is
+        kept: a changed model gets a new tag.
+
+        Raises
+        ------
+        FileExistsError
+            If the file exists and ``overwrite`` is not set.
+        """
         path = self.modelPath(modelTag, spectrograph)
+        if path.exists() and not overwrite:
+            raise FileExistsError(f"{path} exists; a changed model needs a new modelTag")
         path.parent.mkdir(parents=True, exist_ok=True)
         saveFits(path, model)
         return path

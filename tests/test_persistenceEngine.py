@@ -215,6 +215,35 @@ class AdvanceTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(got.trapped[:, unmodelled].any())
         np.testing.assert_array_equal(got.flags & FLAG_UNMODELLED != 0, unmodelled)
 
+    def testInfiniteParametersAreValues(self):
+        # inf is a legitimate parameter value (e.g. no saturation); only NaN means "no value".
+        class Saturating(ModelFormBase):
+            modelName = "TEST_SATURATING"
+            version = 1
+            parameterNames = ("alpha", "dsat")
+
+            def illuminate(self, trapped, illumination, duration, params):
+                scale = 1.0/(1.0 + illumination/params["dsat"])
+                return linearIlluminate(trapped, self.tau, params["alpha"]*scale, illumination,
+                                        duration)
+
+        dsat = np.full(SHAPE, 1e4)
+        dsat[:, :8] = np.inf
+        dsat[0, 0] = np.nan
+        form = Saturating(TAU, alpha=Parameter(ALPHA.reshape(-1, 1, 1), BlockGrid(*SHAPE)),
+                          dsat=Parameter(dsat, BlockGrid(1, 1)))
+        got = advance(_state(), PersistenceModel(form=form),
+                      [Exposure(visit=1, start=START, duration=30.0, charge=_charge(), source="measured")],
+                      until=START + 30.0/DAY)
+        linear = advance(_state(), _model(),
+                         [Exposure(visit=1, start=START, duration=30.0, charge=_charge(), source="measured")],
+                         until=START + 30.0/DAY)
+        np.testing.assert_allclose(got.trapped[:, 1:, :8], linear.trapped[:, 1:, :8], rtol=1e-7)
+        self.assertTrue(np.all(got.trapped[:, :, 8:] < linear.trapped[:, :, 8:]))
+        unmodelled = got.flags & FLAG_UNMODELLED != 0
+        self.assertEqual(int(unmodelled.sum()), 1)
+        self.assertTrue(unmodelled[0, 0])
+
     def testResetCallsTheForm(self):
         class Halving(ModelFormBase):
             modelName = "TEST_HALVING"

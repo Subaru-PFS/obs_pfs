@@ -154,6 +154,15 @@ class PersistenceStoreTestCase(lsst.utils.tests.TestCase):
         np.testing.assert_array_equal(got.form.parameters["alpha"].values, alpha.values)
         self.assertEqual(got.provenance, model.provenance)
 
+    def testModelsAreWriteOnce(self):
+        # A model tag names one parameter version: a changed model gets a new tag.
+        alpha = Parameter(np.full((len(SHARED_TAU), 1, 1), 0.01), BlockGrid(4096, 4096))
+        model = PersistenceModel(form=SumOfExponentials(SHARED_TAU, alpha=alpha))
+        self.store.writeModel(model, "sumexp-v1", 1)
+        with self.assertRaises(FileExistsError):
+            self.store.writeModel(model, "sumexp-v1", 1)
+        self.store.writeModel(model, "sumexp-v1", 1, overwrite=True)
+
     def testState(self):
         state = _state(spectrograph=3)
         path = self.store.writeState(state, 20261101, 152800)
