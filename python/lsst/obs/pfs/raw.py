@@ -19,7 +19,20 @@ if TYPE_CHECKING:
     from lsst.afw.cameraGeom import Detector
     from lsst.daf.base import PropertyList
 
-__all__ = ("PfsRaw", "rotateImageBy90Striped")
+__all__ = ("PfsRaw", "rotateImageBy90Striped", "TRUE_FRAME_HEADER_VISIT",
+           "FRAME_OVERHEAD", "DEFAULT_FRAME_OVERHEAD")
+
+#: First visit whose ``W_H4FRMT`` is the true ASIC frame (2026-11-01).
+TRUE_FRAME_HEADER_VISIT = 152749
+
+#: Seconds each frame lasts beyond ``W_H4FRMT`` in headers written before
+#: `TRUE_FRAME_HEADER_VISIT`, by IRP ratio (``W_H4IRPN``): a fixed per-frame
+#: overhead, measured from the grid dark ramp starts lie on (IRP4 6.92393 ->
+#: 7.00762 s, IRP1 10.85705 -> 10.94168 s).
+FRAME_OVERHEAD = {1: 0.08463, 4: 0.08369}
+
+#: The per-frame overhead for an IRP ratio not in `FRAME_OVERHEAD`.
+DEFAULT_FRAME_OVERHEAD = 0.084
 
 #: Number of row strips :func:`rotateImageBy90Striped` cuts the image into.
 #: The optimum is broad -- 32 to 128 are all within 10% of best on a 4096-row
@@ -312,13 +325,11 @@ class PfsRaw:
         return self.metadata.get("W_H4NRED") if self.isNir() else 1
 
     @property
-    def frameTime(self) -> float:
-        """Seconds per read, from ``W_H4FRMT``.
+    def headerFrameTime(self) -> float:
+        """Seconds per read as the header records it, ``W_H4FRMT``.
 
-        The ASIC clocks the array at a fixed cadence, so this is the only
-        timing information the ramp carries: the per-read extension headers
-        hold read *numbers*, not timestamps. ``DARKTIME`` equals
-        ``frameTime * getNumReads()``.
+        Headers written before `TRUE_FRAME_HEADER_VISIT` omit a fixed
+        per-frame overhead; :attr:`frameTime` is the true frame.
 
         Raises
         ------
@@ -338,61 +349,103 @@ class PfsRaw:
             raise RuntimeError(f"W_H4FRMT={frame} in {self.path} is non-physical")
         return frame
 
-    def readTime(self, readNum: int) -> float:
-        """Seconds from the start of the ramp to the completion of a read.
+    @property
+    def frameTime(self) -> float:
+        """Seconds per read: the true ASIC frame.
 
-        0-indexed, and negative indices count from the end, matching
-        :meth:`positiveIndex`. Read ``k`` integrates over
-        ``[k*frameTime, (k+1)*frameTime]`` and is timestamped at the end of
-        that interval, so ``readTime(-1)`` is the full ramp duration and
-        equals the ``DARKTIME`` header.
+        From visit `TRUE_FRAME_HEADER_VISIT` the header records the true
+        frame. Before it, ``W_H4FRMT`` is short by the fixed per-frame
+        overhead in `FRAME_OVERHEAD` (by IRP ratio), measured from the grid
+        that dark ramp starts lie on. ``DARKTIME`` is not used: it often
+        exceeds ``W_H4NRED`` frames by several.
 
-        The array is scanned progressively within a read, so pixels read
-        early in the frame are sampled slightly before those read late. That
-        sub-frameTime skew is ignored here.
+        Raises
+        ------
+        RuntimeError
+            If ``W_H4FRMT`` is absent or non-physical, or ``W_VISIT`` is
+            absent (which header convention applies is then unknown).
+        """
+        frame = self.headerFrameTime
+        visit = self.metadata.get("W_VISIT")
+        if visit is None:
+            raise RuntimeError(
+                f"no W_VISIT card in {self.path}; cannot tell whether W_H4FRMT is the true frame"
+            )
+        if int(visit) >= TRUE_FRAME_HEADER_VISIT:
+            return frame
+        return frame + FRAME_OVERHEAD.get(int(self.irpN), DEFAULT_FRAME_OVERHEAD)
+
+    def readTime(self, readNum: int, column: Union[float, np.ndarray] = 0.0
+                 ) -> Union[float, np.ndarray]:
+        """Seconds from the start of read 0 to when a read samples a column.
+
+        The array is scanned along image x once per frame, so read ``k``
+        samples image column ``x`` at ``(k + x/W)*frameTime`` after read 0
+        starts, with ``W`` the image width. The charge in the difference of
+        reads ``j < k`` at column ``x`` was collected over
+        ``[readTime(j, x), readTime(k, x)]``: plane ``i`` of a cube anchored
+        at read ``r0`` ends at ``readTime(r0 + i + 1, x)``.
 
         Parameters
         ----------
         readNum : `int`
-            0-indexed read number; negative counts from the end.
+            0-indexed read number; negative counts from the end, matching
+            :meth:`positiveIndex`.
+        column : `float` or `np.ndarray`
+            Image column(s), ``0 <= column < W``.
 
         Returns
         -------
-        time : `float`
-            Seconds since the ramp start.
+        time : `float` or `np.ndarray`
+            Seconds since read 0 started, shaped like ``column``.
+
+        Raises
+        ------
+        ValueError
+            If a column lies outside the image.
         """
-        return (self.positiveIndex(readNum) + 1)*self.frameTime
+        return (self.positiveIndex(readNum) + self._columnPhase(column))*self.frameTime
 
-    def readTimes(self) -> np.ndarray:
-        """Seconds from the start of the ramp for every read.
+    def readTimes(self, column: Union[float, np.ndarray] = 0.0) -> np.ndarray:
+        """Seconds from the start of read 0 to every read's sample of a column.
 
-        The whole-ramp form of :meth:`readTime`; models are evaluated over
-        entire ramps, and a scalar-only accessor would force a Python loop
-        per read.
+        The whole-ramp form of :meth:`readTime`.
+
+        Parameters
+        ----------
+        column : `float` or `np.ndarray`
+            Image column(s), ``0 <= column < W``.
 
         Returns
         -------
         times : `np.ndarray`
-            ``(getNumReads(),)`` float64, increasing.
+            ``(getNumReads(),) + column.shape`` float64, increasing along the
+            first axis.
         """
-        return (np.arange(self.getNumReads(), dtype=float) + 1.0)*self.frameTime
+        phase = np.asarray(self._columnPhase(column))
+        reads = np.arange(self.getNumReads(), dtype=float).reshape((-1,) + (1,)*phase.ndim)
+        return (reads + phase)*self.frameTime
 
-    def readMjd(self, readNum: int) -> float:
-        """MJD at which a read completed.
+    def readMjd(self, readNum: int, column: Union[float, np.ndarray] = 0.0
+                ) -> Union[float, np.ndarray]:
+        """MJD at which a read samples a column.
 
-        :meth:`readTime` offset from the ramp start, ``MJD-STR``. This is the
-        absolute clock a persistence model needs in order to relate one
-        exposure's ramp to another's.
+        :meth:`readTime` from the start of read 0, ``MJD-STR``, on this
+        camera's own clock. That holds for darks and for flats with nominal
+        headers; lamp-stamped flats and science exposures stamp ``MJD-STR``
+        with the lamp or shutter instead.
 
         Parameters
         ----------
         readNum : `int`
             0-indexed read number; negative counts from the end.
+        column : `float` or `np.ndarray`
+            Image column(s), ``0 <= column < W``.
 
         Returns
         -------
-        mjd : `float`
-            MJD of the read, in days.
+        mjd : `float` or `np.ndarray`
+            MJD of the sample, in days, shaped like ``column``.
 
         Raises
         ------
@@ -404,7 +457,16 @@ class PfsRaw:
             raise RuntimeError(
                 f"no MJD-STR card in {self.path}; absolute read times are unavailable"
             )
-        return float(start) + self.readTime(readNum)/86400.0
+        return float(start) + self.readTime(readNum, column)/86400.0
+
+    def _columnPhase(self, column: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        """Fraction of a frame by which the scan reaches image ``column``."""
+        width = self.h4Size
+        column = np.asarray(column, dtype=float)
+        if np.any(column < 0) or np.any(column >= width):
+            raise ValueError(f"image columns must lie in [0, {width}), got {column}")
+        phase = column/width
+        return float(phase) if phase.ndim == 0 else phase
 
     def getNirImage(self, bbox: Optional["Box2I"] = None) -> ImageF:
         """Return a quicklook estimate of the NIR image
