@@ -47,37 +47,28 @@ class PfsIsrConnectionsTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(connections.badRefPixels.minimum, 0)
 
     def testPersistenceIsOffByDefault(self):
-        """Persistence correction is opt-in.
-
-        The coefficients are fitted from partial illumination of the
-        detector, so until coverage is real the correction must not be
-        applied to pixels that never constrained it.
-        """
+        """Persistence correction is opt-in."""
         config = PfsIsrTask.ConfigClass()
         self.assertFalse(config.h4.doPersistence)
         connections = PfsIsrConnections(config=config)
         self.assertNotIn("persistenceModel", connections.prerequisiteInputs)
         self.assertNotIn("persistenceState", connections.inputs)
 
-    def testPersistenceModelIsOptionalWhenEnabled(self):
-        """Enabled, the model is present but optional, like the other calibs."""
+    def testStoreBackedPersistenceUsesNoButlerInputs(self):
+        """Enabled, the model and state come from the persistence store
+        (``persistence.source = "store"``), which the subtask reads; nothing
+        is registered with the butler, so neither is a connection."""
         config = PfsIsrTask.ConfigClass()
         config.h4.doPersistence = True
+        self.assertEqual(config.persistence.source, "store")
         connections = PfsIsrConnections(config=config)
-        self.assertIn("persistenceModel", connections.prerequisiteInputs)
-        self.assertEqual(connections.persistenceModel.minimum, 0)
+        self.assertNotIn("persistenceModel", connections.prerequisiteInputs)
+        self.assertNotIn("persistenceState", connections.inputs)
 
-    def testPersistenceStateIsAnOrdinaryInput(self):
-        """The per-visit state comes from a task in the same pipeline, not
-        from a calib collection, so it is an Input rather than a
-        PrerequisiteInput."""
-        config = PfsIsrTask.ConfigClass()
-        config.h4.doPersistence = True
-        connections = PfsIsrConnections(config=config)
-        self.assertIn("persistenceState", connections.inputs)
-        self.assertEqual(
-            set(connections.persistenceState.dimensions),
-            {"instrument", "visit", "arm", "spectrograph"})
+    def testPersistenceSubtask(self):
+        """The engine is a configurable subtask of the ISR task."""
+        task = PfsIsrTask(config=PfsIsrTask.ConfigClass())
+        self.assertEqual(type(task.persistence).__name__, "PersistenceTask")
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

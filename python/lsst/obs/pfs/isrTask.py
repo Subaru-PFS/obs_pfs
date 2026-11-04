@@ -54,6 +54,7 @@ from . import h4Linearity
 from .h4Linearity.chunking import rowChunks
 from .maskPlanes import addObsPfsMaskPlanes
 from .overscan import PfsOverscanCorrectionTask
+from .persistence.task import PersistenceTask
 from pfs.drp.stella.crosstalk import PfsCrosstalkTask
 
 ___all__ = ["IsrTask", "IsrTaskConfig"]
@@ -145,12 +146,9 @@ class H4Config(pexConfig.Config):
 
     doPersistence = pexConfig.Field(
         dtype=bool, default=False,
-        doc="Subtract predicted image persistence from the linearized ramp? "
-            "Off by default: the coefficients are fitted from partial "
-            "illumination of the detector, so until coverage is real the "
-            "correction should not be applied to pixels that never "
-            "constrained it. Requires both a persistenceModel calib and a "
-            "per-visit persistenceState.",
+        doc="Subtract the release predicted from the trap state (isr.persistence) from the "
+            "linearized ramp? The model and the visit's state come from the persistence "
+            "engine's store (persistence.storeRoot, modelTag, doseTag).",
     )
 
     doCR = pexConfig.Field(
@@ -1093,7 +1091,8 @@ class PfsIsrConnections(PipelineTaskConnections, dimensions=("instrument", "visi
             self.prerequisiteInputs.remove("badRefPixels")
         if config.h4.doLinearize is not True:
             self.prerequisiteInputs.remove("linearity")
-        if config.h4.doPersistence is not True:
+        if config.h4.doPersistence is not True or config.persistence.source == "store":
+            # The store is read by the persistence subtask, not through the butler.
             self.prerequisiteInputs.remove("persistenceModel")
             self.inputs.remove("persistenceState")
         if config.doFlat is not True:
@@ -1186,6 +1185,10 @@ but if you have a sufficiently large cosmic ray flux you might want to reconside
     overscan = pexConfig.ConfigurableField(
         target=PfsOverscanCorrectionTask,
         doc="Overscan subtraction task for image segments.",
+    )
+    persistence = pexConfig.ConfigurableField(
+        target=PersistenceTask,
+        doc="H4 persistence engine: trap state, release prediction and correction.",
     )
 
     def setDefaults(self):
@@ -1323,6 +1326,10 @@ class PfsIsrTask(ipIsr.IsrTask):
 
     Methods have been split into subtasks that can be redirected appropriately.
     """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.makeSubtask("persistence")
 
     def ensureExposure(self, inputExp, camera=None, detectorNum=None):
         if isinstance(inputExp, afwImage.DecoratedImageU):
@@ -1637,10 +1644,11 @@ class PfsIsrTask(ipIsr.IsrTask):
         ipcCoeffs : `dict` of `dict` of `float`, optional
             IPC coefficients.  ipcCoeffs[dx][dy] is the fraction of flux at (dx, dy).
         persistenceModel : `lsst.obs.pfs.persistence.PersistenceModel`, optional
-            Fitted persistence model. Required when ``config.h4.doPersistence``.
-        persistenceState : `lsst.obs.pfs.imageCube.ImageCube`, optional
-            Trap populations at the start of this ramp, one plane per model
-            component. Required when ``config.h4.doPersistence``.
+            Persistence model; with ``persistenceState``, used instead of the
+            store's when ``config.h4.doPersistence``.
+        persistenceState : `lsst.obs.pfs.persistence.PersistenceState`, optional
+            Trapped charge at the start of this ramp's read 0; with
+            ``persistenceModel``, used instead of the store's.
         kwargs : `dict` other keyword arguments specifying e.g. combined biases
             N.b. no values are currently valid
         Returns
@@ -1697,18 +1705,18 @@ class PfsIsrTask(ipIsr.IsrTask):
         else:
             linearity = None
 
+        statePath = None
         if self.config.h4.doPersistence:
-            if persistenceModel is None or persistenceState is None:
-                missing = [name for name, value in
-                           (("persistenceModel", persistenceModel),
-                            ("persistenceState", persistenceState)) if value is None]
-                self.log.warn(
-                    f"doPersistence=True but {' and '.join(missing)} not provided; "
-                    "proceeding without persistence correction for this exposure"
-                )
-                persistenceModel = persistenceState = None
+            if (persistenceModel is None) != (persistenceState is None):
+                raise ValueError("supply both persistenceModel and persistenceState, or neither "
+                                 "(to read them from the persistence store)")
+            if persistenceModel is None:
+                loaded = self.persistence.load(*self._persistenceIds(pfsRaw))
+                persistenceModel, persistenceState = loaded.model, loaded.state
+                statePath = loaded.statePath
         else:
             persistenceModel = persistenceState = None
+        intermediates = {"persistenceImage": None} if persistenceModel is not None else None
 
         # All 3-d ramp-based operations are hidden inside this call. After .makeNirExposure()
         # we operate on a 2-d image.
@@ -1717,7 +1725,8 @@ class PfsIsrTask(ipIsr.IsrTask):
                                                  defects=defects,
                                                  persistenceModel=persistenceModel,
                                                  persistenceState=persistenceState,
-                                                 doReturnRawCube=self.config.h4.doWriteRawCube)
+                                                 doReturnRawCube=self.config.h4.doWriteRawCube,
+                                                 intermediates=intermediates)
 
         # We BAD mask the defects now, but do not interpolate.
         if defects is not None:
@@ -1729,6 +1738,8 @@ class PfsIsrTask(ipIsr.IsrTask):
         gain = channel.getGain()
 
         exposure.image *= gain  # convert to electrons
+        if intermediates is not None and intermediates["persistenceImage"] is not None:
+            self._recordPersistence(pfsRaw, exposure, intermediates["persistenceImage"], statePath)
         # CDS vs UTR variance. Driven by ``H4UTRWT`` (records whether UTR weights
         # were actually applied during ``makeNirExposure``) and ``H4NREAD`` (the
         # actual reads integrated after the firstRead/lastRead trim — *not*
@@ -1989,76 +2000,40 @@ class PfsIsrTask(ipIsr.IsrTask):
             else:
                 cube[:, :, k] -= darkFrame
 
-    def subtractPersistenceCube(self, pfsRaw, cube, persistenceModel, persistenceState,
-                                r0: int = 0) -> None:
-        """Subtract predicted image persistence from ``cube``, in place.
+    @staticmethod
+    def _persistenceIds(pfsRaw):
+        """``(day_obs, visit, spectrograph)`` keying a raw in the persistence store."""
+        obsInfo = pfsRaw.obsInfo
+        return int(obsInfo.observing_day), int(obsInfo.exposure_id), int(obsInfo.ext_spectrograph)
 
-        Runs on the *linearized* cumulative ramp. Charge released by the traps
-        adds to the collected photocharge, and that addition is linear only
-        once the detector nonlinearity has been undone, so this is the first
-        point in the ramp path where a fitted electron-valued amplitude means
-        what it says. It is also still upstream of the delta conversion and
-        the CR detector, whose outlier population is contaminated by
-        persistence echoes.
-
-        Like :meth:`subtractDarkCube`, this walks reads and writes in place:
-        the ramp is the largest object in the process and a second copy is not
-        affordable.
-
-        The ramp is anchored at read ``r0`` -- ``cube[..., i]`` is the charge
-        accumulated between the completion of read ``r0`` and read
-        ``r0 + i + 1`` -- so the state is first advanced across the reads
-        before ``r0``, whose released charge belongs to the discarded anchor.
+    def _recordPersistence(self, pfsRaw, exposure, image, statePath=None):
+        """Header cards for the persistence correction, and its image to the store.
 
         Parameters
         ----------
         pfsRaw : `lsst.obs.pfs.PfsRaw`
-            The raw ramp, supplying the read cadence and the gain.
-        cube : `np.ndarray`
-            ``(H, W, N)`` linearized cumulative ramp in ADU, modified in place.
-        persistenceModel : `lsst.obs.pfs.persistence.PersistenceModel`
-            Fitted model, supplying the time constants.
-        persistenceState : `lsst.obs.pfs.imageCube.ImageCube`
-            Trap populations at the start of the ramp, one plane per
-            component, in electrons.
-        r0 : `int`
-            Absolute index of the first read the cube is anchored at.
+            The raw.
+        exposure : `lsst.afw.image.Exposure`
+            The corrected exposure, in electrons.
+        image : `np.ndarray`
+            The subtracted release, electrons.
+        statePath : `str`, optional
+            The state's store-relative path when it came from the store; the
+            image is written to the store only then.
         """
-        from .persistence.apply import subtractPersistence
-        from .persistence.state import TrapState
-
-        tau = np.asarray(persistenceModel.tau, dtype=float)
-        nComponents = len(tau)
-        nPlanes = persistenceState.getNumReads()
-        if nPlanes != nComponents:
-            raise RuntimeError(
-                f"persistenceState has {nPlanes} planes but the model has "
-                f"{nComponents} components"
-            )
-
-        trapped = np.empty((nComponents,) + cube.shape[:-1], dtype=float)
-        for i in range(nComponents):
-            plane = persistenceState.getReadArray(i)
-            if plane.shape != cube.shape[:-1]:
-                raise RuntimeError(
-                    f"persistenceState plane {i} has shape {plane.shape}, "
-                    f"expected {cube.shape[:-1]}"
-                )
-            trapped[i] = plane
-
-        state = TrapState(trapped=trapped, tau=tau, mjd=pfsRaw.readMjd(0))
-
-        frameTime = pfsRaw.frameTime
-        if r0 > 0:
-            # Charge released before the anchor read is part of the baseline
-            # that was differenced away, so it is propagated but discarded.
-            state.idle(pfsRaw.readTime(r0))
-
-        # cube[..., i] spans (readTime(r0), readTime(r0 + i + 1)].
-        readTimes = (np.arange(cube.shape[-1], dtype=float) + 1.0)*frameTime
-
-        channel = pfsRaw.detector[0]
-        subtractPersistence(cube, state, readTimes, gain=channel.getGain())
+        config = self.config.persistence
+        cards = {
+            "PERSMODL": config.modelTag or "",
+            "PERSDOSE": config.doseTag or "",
+            "PERSSTAT": statePath or "supplied",
+            "PERSSUM": float(np.sum(image, dtype=np.float64)),
+        }
+        metadata = exposure.getMetadata()
+        for key, value in cards.items():
+            metadata.set(key, value)
+        if config.doWriteImage and statePath is not None:
+            path = self.persistence.writeImage(image, cards, *self._persistenceIds(pfsRaw))
+            self.log.info(f"persistence image written to {path}")
 
     def getDarkCube(self, nirDark, nreads: Optional[int] = None, r0: int = 0) -> np.ndarray:
         """Get the dark cube for the NIR ramp.
@@ -2247,8 +2222,8 @@ class PfsIsrTask(ipIsr.IsrTask):
         )
 
     _INTERMEDIATE_KEYS = (
-        'raw', 'darkSubbed', 'linearized', 'persistenceSubbed', 'crCorrected',
-        'crResult', 'rateStabilityResult',
+        'raw', 'darkSubbed', 'linearized', 'persistenceSubbed', 'persistenceImage',
+        'crCorrected', 'crResult', 'rateStabilityResult',
     )
 
     def checkNirDark(self, pfsRaw, nirDark, nReadsNeeded):
@@ -2354,11 +2329,13 @@ class PfsIsrTask(ipIsr.IsrTask):
             Known bad pixels; excluded from the CR/glitch detector's
             statistics and folded into the linearity-time mask.
         persistenceModel : `lsst.obs.pfs.persistence.PersistenceModel`, optional
-            Fitted persistence model, supplying the time constants. `None`
-            skips the persistence correction.
-        persistenceState : `lsst.obs.pfs.imageCube.ImageCube`, optional
-            Trap populations at the start of this ramp, one plane per
-            component, in electrons. `None` skips the correction.
+            Persistence model. `None` skips the persistence correction.
+        persistenceState : `lsst.obs.pfs.persistence.PersistenceState`, optional
+            Trapped charge at the start of this ramp's read 0. `None` skips
+            the correction. The release is subtracted from the linearized
+            cumulative ramp (UTR) or the linearized CDS image by
+            ``self.persistence``; ``intermediates['persistenceImage']``
+            receives it in electrons.
         doReturnRawCube : `bool`, optional
             Reconstruct and return the (post-linearization, post-CR)
             cumulative ramp cube alongside the 2-D image. Defaults to
@@ -2427,6 +2404,15 @@ class PfsIsrTask(ipIsr.IsrTask):
                     f"unknown intermediates keys: {sorted(unknown)}; "
                     f"expected subset of {self._INTERMEDIATE_KEYS}."
                 )
+
+        if persistenceModel is None or persistenceState is None:
+            persistenceModel = persistenceState = None
+        elif not (self.config.h4.doLinearize and linearity is not None):
+            # The model is calibrated on collected charge, which is linear only
+            # once the nonlinearity is undone.
+            self.log.warning("persistence correction needs a linearized ramp; this exposure "
+                             "is uncorrected")
+            persistenceModel = persistenceState = None
 
         # Dispatch CDS/UTR and the read range by observation type, then
         # resolve to absolute, 0-indexed inclusive bounds.
@@ -2504,13 +2490,12 @@ class PfsIsrTask(ipIsr.IsrTask):
             else:
                 nirImage = frameR1 if frameR0 is None else frameR1 - frameR0
 
-            if persistenceModel is not None and persistenceState is not None:
-                # The CDS arm differences two endpoint frames rather than
-                # walking the ramp, so there is nowhere to apply a per-read
-                # correction. Arcs and flats reduce this way; they deposit
-                # persistence but rarely need it removed from themselves.
-                self.log.warn("persistence correction is not implemented for the "
-                              "CDS arm; this exposure is uncorrected")
+            if persistenceModel is not None:
+                self.log.info("subtracting persistence (CDS).")
+                persistenceImage = self.persistence.correctImage(
+                    pfsRaw, nirImage, persistenceState, persistenceModel, r0, r1)
+                if 'persistenceImage' in captureKeys:
+                    intermediates['persistenceImage'] = persistenceImage
         else:
             self.log.info(f"reading ramp over reads [{r0}, {r1}]...")
             # ``flux`` is the cumulative IRP-corrected ramp zero-anchored
@@ -2581,13 +2566,14 @@ class PfsIsrTask(ipIsr.IsrTask):
                 if 'linearized' in captureKeys:
                     intermediates['linearized'] = flux.copy()  # (H, W, N) post-lin, pre-CR
 
-                if persistenceModel is not None and persistenceState is not None:
+                if persistenceModel is not None:
                     self.log.info("subtracting persistence (per-read, in place).")
-                    self.subtractPersistenceCube(
-                        pfsRaw, flux, persistenceModel, persistenceState, r0=r0)
-
+                    persistenceImage = self.persistence.correct(
+                        pfsRaw, flux, persistenceState, persistenceModel, r0)
                     if 'persistenceSubbed' in captureKeys:
                         intermediates['persistenceSubbed'] = flux.copy()  # (H, W, N)
+                    if 'persistenceImage' in captureKeys:
+                        intermediates['persistenceImage'] = persistenceImage
 
                 # Switch from cumulative flux to delta-space for everything
                 # downstream of linearization. The CR/glitch detector
