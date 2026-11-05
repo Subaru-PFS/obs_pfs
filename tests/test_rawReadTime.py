@@ -13,8 +13,9 @@ import numpy as np
 
 import lsst.utils.tests
 
+from lsst.daf.base import PropertyList
 from lsst.obs.pfs.raw import (PfsRaw, TRUE_FRAME_HEADER_VISIT, FRAME_OVERHEAD,
-                              DEFAULT_FRAME_OVERHEAD)
+                              DEFAULT_FRAME_OVERHEAD, trueFrameTime)
 
 #: Header values of an IRP1 dark, visit 140881 (day_obs 20260404).
 HEADER_FRAME_IRP1 = 10.85705
@@ -119,6 +120,29 @@ class FrameTimeTestCase(lsst.utils.tests.TestCase):
         raw = _makeNirRaw(**{"DARKTIME": HEADER_FRAME_IRP1*(NREADS + 5)})
         self.assertAlmostEqual(raw.frameTime, TRUE_FRAME_IRP1, places=9)
         self.assertAlmostEqual(raw.readTime(-1), (NREADS - 1)*TRUE_FRAME_IRP1, places=9)
+
+
+class TrueFrameTimeTestCase(lsst.utils.tests.TestCase):
+    """The true frame from a header alone, e.g. a ``postISRCCD``'s, which keeps the raw's cards."""
+
+    def testHeaderGivesTheRawsFrame(self):
+        raws = [_makeNirRaw(), _makeIrp4Raw(TRUE_FRAME_HEADER_VISIT - 1),
+                _makeIrp4Raw(TRUE_FRAME_HEADER_VISIT, frame=CORRECTED_HEADER_FRAME_IRP4)]
+        for raw in raws:
+            with self.subTest(visit=raw.metadata["W_VISIT"], irp=raw.irpN):
+                metadata = PropertyList()
+                for key, value in raw.metadata.items():
+                    metadata.set(key, value)
+                self.assertEqual(trueFrameTime(metadata), raw.frameTime)
+                self.assertEqual(trueFrameTime(dict(raw.metadata)), raw.frameTime)
+
+    def testMissingCardsAreLoudErrors(self):
+        for card in ("W_H4FRMT", "W_VISIT", "W_H4IRPN"):
+            with self.subTest(card=card):
+                metadata = dict(_makeIrp4Raw(TRUE_FRAME_HEADER_VISIT - 1).metadata)
+                del metadata[card]
+                with self.assertRaises(RuntimeError):
+                    trueFrameTime(metadata)
 
 
 class ReadTimeTestCase(lsst.utils.tests.TestCase):

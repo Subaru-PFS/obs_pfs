@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from lsst.daf.base import PropertyList
 
 __all__ = ("PfsRaw", "rotateImageBy90Striped", "TRUE_FRAME_HEADER_VISIT",
-           "FRAME_OVERHEAD", "DEFAULT_FRAME_OVERHEAD")
+           "FRAME_OVERHEAD", "DEFAULT_FRAME_OVERHEAD", "trueFrameTime")
 
 #: First visit whose ``W_H4FRMT`` is the true ASIC frame (2026-11-01).
 TRUE_FRAME_HEADER_VISIT = 152749
@@ -33,6 +33,53 @@ FRAME_OVERHEAD = {1: 0.08463, 4: 0.08369}
 
 #: The per-frame overhead for an IRP ratio not in `FRAME_OVERHEAD`.
 DEFAULT_FRAME_OVERHEAD = 0.084
+
+
+def _headerFrameTime(metadata, source: str) -> float:
+    frame = metadata.get("W_H4FRMT")
+    if frame is None:
+        raise RuntimeError(f"no W_H4FRMT card in {source}; per-read times are unavailable")
+    frame = float(frame)
+    if not frame > 0.0:
+        raise RuntimeError(f"W_H4FRMT={frame} in {source} is non-physical")
+    return frame
+
+
+def trueFrameTime(metadata, source: str = "the header") -> float:
+    """Seconds per read, the true ASIC frame, from an H4 header.
+
+    From visit `TRUE_FRAME_HEADER_VISIT` the header's ``W_H4FRMT`` is the true
+    frame. Before it, ``W_H4FRMT`` is short by the fixed per-frame overhead
+    in `FRAME_OVERHEAD` (by IRP ratio, ``W_H4IRPN``), measured from the grid
+    that dark ramp starts lie on. ``DARKTIME`` is not used: it often exceeds
+    ``W_H4NRED`` frames by several.
+
+    Parameters
+    ----------
+    metadata : `lsst.daf.base.PropertyList` or `dict`
+        A raw's header, or one that keeps its cards (a ``postISRCCD``'s).
+    source : `str`
+        What the header belongs to, for messages.
+
+    Raises
+    ------
+    RuntimeError
+        If ``W_H4FRMT`` is absent or non-physical, or ``W_VISIT`` or
+        ``W_H4IRPN`` is absent (which header convention applies is then
+        unknown). A missing cadence defaulted to zero would collapse every
+        read onto one time, so this fails loudly instead.
+    """
+    frame = _headerFrameTime(metadata, source)
+    visit = metadata.get("W_VISIT")
+    if visit is None:
+        raise RuntimeError(f"no W_VISIT card in {source}; cannot tell whether W_H4FRMT is the true frame")
+    if int(visit) >= TRUE_FRAME_HEADER_VISIT:
+        return frame
+    irpN = metadata.get("W_H4IRPN")
+    if irpN is None:
+        raise RuntimeError(f"no W_H4IRPN card in {source}; the frame overhead depends on it")
+    return frame + FRAME_OVERHEAD.get(int(irpN), DEFAULT_FRAME_OVERHEAD)
+
 
 #: Number of row strips :func:`rotateImageBy90Striped` cuts the image into.
 #: The optimum is broad -- 32 to 128 are all within 10% of best on a 4096-row
@@ -339,41 +386,19 @@ class PfsRaw:
             silently destroy any time-dependent model fitted to the ramp,
             so this fails loudly instead.
         """
-        frame = self.metadata.get("W_H4FRMT")
-        if frame is None:
-            raise RuntimeError(
-                f"no W_H4FRMT card in {self.path}; per-read times are unavailable"
-            )
-        frame = float(frame)
-        if not frame > 0.0:
-            raise RuntimeError(f"W_H4FRMT={frame} in {self.path} is non-physical")
-        return frame
+        return _headerFrameTime(self.metadata, self.path)
 
     @property
     def frameTime(self) -> float:
-        """Seconds per read: the true ASIC frame.
-
-        From visit `TRUE_FRAME_HEADER_VISIT` the header records the true
-        frame. Before it, ``W_H4FRMT`` is short by the fixed per-frame
-        overhead in `FRAME_OVERHEAD` (by IRP ratio), measured from the grid
-        that dark ramp starts lie on. ``DARKTIME`` is not used: it often
-        exceeds ``W_H4NRED`` frames by several.
+        """Seconds per read: the true ASIC frame (`trueFrameTime`).
 
         Raises
         ------
         RuntimeError
-            If ``W_H4FRMT`` is absent or non-physical, or ``W_VISIT`` is
-            absent (which header convention applies is then unknown).
+            If ``W_H4FRMT`` is absent or non-physical, or ``W_VISIT`` or
+            ``W_H4IRPN`` is absent.
         """
-        frame = self.headerFrameTime
-        visit = self.metadata.get("W_VISIT")
-        if visit is None:
-            raise RuntimeError(
-                f"no W_VISIT card in {self.path}; cannot tell whether W_H4FRMT is the true frame"
-            )
-        if int(visit) >= TRUE_FRAME_HEADER_VISIT:
-            return frame
-        return frame + FRAME_OVERHEAD.get(int(self.irpN), DEFAULT_FRAME_OVERHEAD)
+        return trueFrameTime(self.metadata, self.path)
 
     def readTime(self, readNum: int, column: Union[float, np.ndarray] = 0.0
                  ) -> Union[float, np.ndarray]:
