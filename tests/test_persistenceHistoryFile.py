@@ -1,0 +1,271 @@
+"""A detector's history as an event list, and the engine events each visit gives.
+
+Data + Eval write one CSV per camera: every visit in time order with its role
+(measured, templated, zero, ...). The engine reads it, checks it against the
+exclusions table, and turns each visit into `Exposure`, `Reset` and
+`Interrupt` events. Read-out ramps take read 0 and the illumination window
+from a timing source; hidden exposures take their times from the registry.
+"""
+import csv
+import os
+import tempfile
+import unittest
+
+import numpy as np
+
+import lsst.utils.tests
+
+from lsst.obs.pfs.persistence.dose import IDLE_EFFICIENCY, Dose
+from lsst.obs.pfs.persistence.engine import Exposure, Interrupt, Reset
+from lsst.obs.pfs.persistence.historyFile import HISTORY_ROLES, HistoryEvents, readHistory
+from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
+
+SHAPE = (6, 8)
+COLUMNS = ("visit day_obs type lamps lampKey seq start end exptime lampTime onN role collection "
+           "template scale note").split()
+T0 = 5299499814.261           # MJD seconds
+
+
+def _row(visit, role, obsType="dark", start=0.0, exptime=900.0, lampTime=0.0, onN=1, collection="",
+         template="", scale="", lampKey="", note=""):
+    return dict(visit=visit, day_obs=20261023, type=obsType, lamps=lampKey, lampKey=lampKey, seq=obsType,
+                start=f"{T0 + start:.3f}", end=f"{T0 + start + exptime:.3f}", exptime=exptime,
+                lampTime=lampTime, onN=onN, role=role, collection=collection, template=template,
+                scale=scale, note=note)
+
+
+def _rows():
+    templateScale = f"{IDLE_EFFICIENCY[1]*47.25/46.866:.5f}"
+    return [
+        _row(152311, "excluded", note="cooling"),
+        _row(152314, "interrupt", start=1000.0, note="warm-up 2 end: state zero"),
+        _row(152400, "dark", start=2000.0),
+        _row(152423, "measured", "comparison", start=3000.0, exptime=46.847, lampTime=46.866,
+             collection="run/a", lampKey="Ne_eng"),
+        _row(152446, "templated", "comparison", start=3100.0, exptime=47.2, lampTime=47.25, onN=0,
+             template=152423, scale=templateScale, lampKey="Ne_eng", note="hidden lamp; eta 0.87"),
+        _row(152485, "zero", "flat", start=3200.0, exptime=10.007, lampTime=10.007, onN=0,
+             lampKey="unlit"),
+        _row(152500, "zero", "science", start=3300.0, exptime=60.0, lampTime=60.0, onN=0),
+        _row(152511, "undosed", "comparison", start=3400.0, exptime=5.0, lampTime=0.0),
+        _row(152530, "test", "test", start=3500.0, exptime=10.0),
+        _row(152531, "test", "test", start=3600.0, exptime=10.0, onN=0),
+        _row(152532, "bias", "bias", start=3700.0, exptime=0.0),
+        _row(152800, "measured", "science", start=4000.0, exptime=900.0, lampTime=900.0,
+             collection="run/b"),
+    ]
+
+
+def _write(rows, directory):
+    path = os.path.join(directory, "events-n1.csv")
+    with open(path, "w", newline="") as fd:
+        writer = csv.DictWriter(fd, fieldnames=COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+class _Timing:
+    """Read 0 one second before the registry start, light from two seconds after it."""
+
+    def readZero(self, visit):
+        return visit.start - 1.0/SECONDS_PER_DAY
+
+    def illumination(self, visit):
+        return visit.start + 2.0/SECONDS_PER_DAY, visit.lampTime
+
+
+class _Doses:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, visit):
+        self.calls.append(visit.visit)
+        rng = np.random.RandomState(visit.visit % 1000)
+        mask = np.zeros(SHAPE, dtype=bool)
+        mask[1, 2] = True
+        return Dose(visit=visit.visit, charge=np.asarray(rng.uniform(0, 1e4, SHAPE), dtype=np.float32),
+                    mask=mask, reads=(0, 6), estimator="cds", frame=7.00762)
+
+
+class _Case(lsst.utils.tests.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp(prefix="historyFile-")
+
+    def tearDown(self):
+        for name in os.listdir(self.directory):
+            os.remove(os.path.join(self.directory, name))
+        os.rmdir(self.directory)
+
+    def read(self, rows=None):
+        return readHistory(_write(_rows() if rows is None else rows, self.directory), spectrograph=1)
+
+    def checkRefused(self, rows):
+        with self.assertRaises(ValueError):
+            self.read(rows)
+
+
+class ReadHistoryTestCase(_Case):
+    def testRows(self):
+        history = self.read()
+        self.assertEqual([v.visit for v in history], [int(r["visit"]) for r in _rows()])
+        templated = history[4]
+        self.assertEqual(templated.role, "templated")
+        self.assertEqual(templated.template, 152423)
+        self.assertIsInstance(templated.scale, float)
+        self.assertFalse(templated.readOnN)
+        self.assertEqual(templated.start, (T0 + 3100.0)/SECONDS_PER_DAY)
+        self.assertEqual(history[3].collection, "run/a")
+        self.assertIsNone(history[2].collection)
+        self.assertIsNone(history[2].template)
+        self.assertTrue(history[2].readOnN)
+
+    def testRoles(self):
+        self.assertEqual(set(HISTORY_ROLES), {"interrupt", "measured", "templated", "zero", "undosed",
+                                              "excluded", "dark", "bias", "test"})
+        rows = _rows()
+        rows[2]["role"] = "guessed"
+        self.checkRefused(rows)
+
+    def testTimeOrder(self):
+        rows = _rows()
+        rows[2], rows[3] = rows[3], rows[2]
+        self.checkRefused(rows)
+
+    def testSkippedVisitsMustBeExcluded(self):
+        rows = _rows()
+        rows[8]["visit"] = 152534             # a short test, too short for ISR
+        self.checkRefused(rows)
+        rows[8]["role"] = "excluded"
+        self.read(rows)
+
+    def testInterruptMustBeAWarmUpEnd(self):
+        rows = _rows()
+        rows[1]["visit"] = 152315
+        self.checkRefused(rows)
+
+    def testTemplatedNeedsAMeasuredTemplateAndScale(self):
+        for key, value in (("template", ""), ("scale", ""), ("template", 152400)):
+            with self.subTest(key=key, value=value):
+                rows = _rows()
+                rows[4][key] = value
+                self.checkRefused(rows)
+
+    def testMeasuredNeedsACollection(self):
+        rows = _rows()
+        rows[3]["collection"] = ""
+        self.checkRefused(rows)
+
+
+class HistoryEventsTestCase(_Case):
+    def setUp(self):
+        super().setUp()
+        self.history = self.read()
+        self.doses = _Doses()
+        self.events = HistoryEvents(self.history, spectrograph=1, doses=self.doses, timing=_Timing())
+        self.timing = _Timing()
+
+    def eventsOf(self, index):
+        return self.events.events(self.history[index])
+
+    def testExcludedAndUnreadTestsGiveNothing(self):
+        self.assertEqual(self.eventsOf(0), [])
+        self.assertEqual(self.eventsOf(9), [])
+
+    def testLeakedVisitMarksTheStateUnreliable(self):
+        rows = _rows()
+        rows[0]["visit"] = 152284             # the room light of 2026-10-16
+        history = self.read(rows)
+        events = HistoryEvents(history, spectrograph=1, doses=self.doses, timing=_Timing())
+        self.assertEqual(events.events(history[0]), [Interrupt(history[0].start, "leak")])
+
+    def testInterruptEmptiesTheStateAtReadZero(self):
+        visit = self.history[1]
+        read0 = self.timing.readZero(visit)
+        self.assertEqual(self.eventsOf(1), [Interrupt(read0, "warmup"), Reset(read0)])
+
+    def testRampsWithoutLightReset(self):
+        for index in (2, 8, 10):
+            with self.subTest(visit=self.history[index].visit):
+                self.assertEqual(self.eventsOf(index), [Reset(self.timing.readZero(self.history[index]))])
+
+    def testMeasured(self):
+        visit = self.history[3]
+        reset, exposure = self.eventsOf(3)
+        read0 = self.timing.readZero(visit)
+        self.assertEqual(reset, Reset(read0))
+        start, duration = self.timing.illumination(visit)
+        self.assertIsInstance(exposure, Exposure)
+        self.assertEqual((exposure.visit, exposure.start, exposure.duration, exposure.source,
+                          exposure.efficiency), (152423, start, duration, "measured", 1.0))
+        dose = _Doses()(visit)
+        np.testing.assert_array_equal(exposure.charge, dose.charge)
+        np.testing.assert_array_equal(exposure.mask, dose.mask)
+        self.assertEqual(exposure.ramp, dose.ramp(read0))
+
+    def testTemplated(self):
+        visit = self.history[4]
+        (exposure,) = self.eventsOf(4)
+        template = _Doses()(self.history[3])
+        self.assertEqual((exposure.visit, exposure.start, exposure.duration, exposure.source),
+                         (152446, visit.start, visit.lampTime, "templated"))
+        self.assertEqual(exposure.efficiency, IDLE_EFFICIENCY[1])
+        self.assertIsNone(exposure.ramp)
+        np.testing.assert_allclose(exposure.charge, template.charge*47.25/46.866, rtol=1e-6)
+        np.testing.assert_array_equal(exposure.mask, template.mask)
+        self.assertEqual(self.doses.calls, [152423])
+
+    def testTemplateScaleMustAgreeWithThePolicy(self):
+        rows = _rows()
+        rows[4]["scale"] = "0.5"
+        history = self.read(rows)
+        with self.assertRaises(ValueError):
+            HistoryEvents(history, spectrograph=1, doses=self.doses, timing=_Timing()).events(history[4])
+
+    def testHiddenZero(self):
+        for index, duration in ((5, 10.007), (6, 60.0)):
+            visit = self.history[index]
+            with self.subTest(visit=visit.visit):
+                (exposure,) = self.eventsOf(index)
+                self.assertEqual((exposure.start, exposure.duration, exposure.source, exposure.efficiency),
+                                 (visit.start, duration, "zero", IDLE_EFFICIENCY[1]))
+                self.assertIsNone(exposure.charge)
+
+    def testUndosedIsAReadOutZero(self):
+        visit = self.history[7]
+        reset, exposure = self.eventsOf(7)
+        self.assertEqual(reset, Reset(self.timing.readZero(visit)))
+        self.assertEqual((exposure.start, exposure.duration, exposure.source, exposure.efficiency),
+                         (visit.start, 5.0, "zero", 1.0))
+
+    def testDosesAreReadOnlyWhenNeeded(self):
+        for index in (0, 1, 2, 5, 6, 7, 8, 9, 10):
+            self.eventsOf(index)
+        self.assertEqual(self.doses.calls, [])
+
+    def testIterationIsInTimeOrder(self):
+        visits = [visit.visit for visit, _ in self.events]
+        self.assertEqual(visits, [v.visit for v in self.history])
+
+    def testSummary(self):
+        summary = self.events.summary()
+        self.assertEqual(summary["measured"], {"visits": 2, "seconds": 46.866 + 900.0})
+        self.assertEqual(summary["templated"], {"visits": 1, "seconds": 47.25})
+        self.assertEqual(summary["zero"], {"visits": 3, "seconds": 10.007 + 60.0 + 5.0})
+        total = 46.866 + 900.0 + 47.25 + 10.007 + 60.0 + 5.0
+        self.assertAlmostEqual(summary["templatedFraction"], 47.25/total, places=12)
+        self.assertAlmostEqual(summary["zeroFraction"], 75.007/total, places=12)
+        self.assertEqual(summary["undosed"], [152511])
+
+
+class TestMemory(lsst.utils.tests.MemoryTestCase):
+    pass
+
+
+def setup_module(module):
+    lsst.utils.tests.init()
+
+
+if __name__ == "__main__":
+    lsst.utils.tests.init()
+    unittest.main()
