@@ -75,6 +75,22 @@ class LeakTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(exclusions.leakSuspect(start - 1.0e-6))
 
 
+class UnreadTestCase(lsst.utils.tests.TestCase):
+    def testAsicFaultVisitsAreUnread(self):
+        for visit in (152673, 152678, 152683):
+            self.assertTrue(exclusions.unread(4, visit))
+        self.assertFalse(exclusions.unread(4, 152684))
+        self.assertFalse(exclusions.unread(1, 152673))
+
+
+class MaskAcceptedTestCase(lsst.utils.tests.TestCase):
+    def testAcceptedDoses(self):
+        self.assertTrue(exclusions.maskAccepted(3, 152587))
+        self.assertTrue(exclusions.maskAccepted(4, 152587))
+        self.assertFalse(exclusions.maskAccepted(1, 152587))
+        self.assertFalse(exclusions.maskAccepted(4, 152588))
+
+
 class HistoryResetTestCase(lsst.utils.tests.TestCase):
     def testN2WarmUpClearedItsHistory(self):
         self.assertEqual(exclusions.historyReset(2), 5297404741.44/SECONDS_PER_DAY)

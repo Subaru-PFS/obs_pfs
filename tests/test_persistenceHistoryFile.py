@@ -139,6 +139,14 @@ class ReadHistoryTestCase(_Case):
         rows[8]["role"] = "excluded"
         self.read(rows)
 
+    def testUnreadVisitsMustBeHidden(self):
+        # n4's ASIC-fault raws carry no signal: such a visit is hidden, never measured.
+        rows = _rows()
+        rows[3]["visit"] = 152673
+        rows[4]["template"] = 152673
+        with self.assertRaises(ValueError):
+            readHistory(_write(rows, self.directory), spectrograph=4)
+
     def testInterruptMustBeAWarmUpEnd(self):
         rows = _rows()
         rows[1]["visit"] = 152315

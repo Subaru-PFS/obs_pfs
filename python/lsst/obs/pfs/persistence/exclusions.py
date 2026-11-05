@@ -30,6 +30,11 @@ The table, per camera (spectrograph):
   settled from 152314 (n1, n2, n4) and 152316 (n3).
 - 152534, 152592, 152674, 152757 (2026-10-31, 11-01): ``test`` exposures of
   1-2 reads, too short for ISR.
+- n4 152673-152683 (2026-10-31): an ASIC fault; every read is mid-scale noise
+  with no signal (`unread`): a hidden exposure on n4.
+- 152587 on n3 and n4: a dose over the BAD/INTRP guard, its flagged pixels
+  checked (a transient in a few channel groups, ordinary signal) and accepted
+  as measured (`maskAccepted`).
 
 After a warm-up a history starts again from zero at the first settled visit
 (`warmUpEnds`).
@@ -41,7 +46,8 @@ from typing import List, Optional
 
 from .state import SECONDS_PER_DAY
 
-__all__ = ("skip", "warm", "warmUpEnds", "leaked", "leakSuspect", "historyReset")
+__all__ = ("skip", "warm", "warmUpEnds", "leaked", "leakSuspect", "historyReset", "unread",
+           "maskAccepted")
 
 _N2_FLOOD = (151243, 151286)
 _FAILED = frozenset(range(151231, 151243)) | {152145, 152146}
@@ -66,6 +72,11 @@ _WARM = {1: ((152191, 152222), (152295, 152310)), 2: ((152191, 152212), (152295,
 #: Per camera, (first, last) visits cooling after each warm-up.
 _COOLING = {1: ((152223, 152225), (152311, 152313)), 2: ((152213, 152215), (152311, 152313)),
             3: ((152213, 152217), (152311, 152315)), 4: ((152213, 152215), (152311, 152313))}
+
+#: Per camera, (first, last) visits whose raw carries no detector signal.
+_UNREAD = {4: ((152673, 152683),)}
+#: Per camera, visits whose dose exceeds the BAD/INTRP guard, checked and accepted.
+_MASK_ACCEPTED = {3: frozenset({152587}), 4: frozenset({152587})}
 
 #: Per camera, the MJD after which earlier history no longer applies.
 _HISTORY_RESETS = {2: 5297404741.44/SECONDS_PER_DAY}
@@ -110,3 +121,13 @@ def leakSuspect(mjd: float) -> bool:
 def historyReset(spectrograph: int) -> Optional[float]:
     """MJD of this camera's latest history reset, or `None`."""
     return _HISTORY_RESETS.get(spectrograph)
+
+
+def unread(spectrograph: int, visit: int) -> bool:
+    """True if this camera's raw for the visit carries no detector signal: a hidden exposure."""
+    return _inRanges(visit, _UNREAD.get(spectrograph, ()))
+
+
+def maskAccepted(spectrograph: int, visit: int) -> bool:
+    """True if this camera's dose exceeds the BAD/INTRP guard but is accepted as measured."""
+    return visit in _MASK_ACCEPTED.get(spectrograph, ())

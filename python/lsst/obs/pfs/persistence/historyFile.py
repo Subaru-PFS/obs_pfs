@@ -133,9 +133,9 @@ def readHistory(path: str, spectrograph: int) -> List[HistoryVisit]:
     ------
     ValueError
         If a role is unknown, the visits are not in time order, a visit the
-        exclusions table skips is not ``excluded``, an interrupt is not at a
-        warm-up end, a measured visit names no collection, or a templated one
-        names no measured template or scale.
+        exclusions table skips is not ``excluded``, an unread one is not
+        hidden, an interrupt is not at a warm-up end, a measured visit names
+        no collection, or a templated one names no measured template or scale.
     """
     with open(path, newline="") as fd:
         history = [_parse(row) for row in csv.DictReader(fd)]
@@ -149,6 +149,8 @@ def readHistory(path: str, spectrograph: int) -> List[HistoryVisit]:
             raise ValueError(f"{where} starts before visit {previous.visit}")
         if exclusions.skip(spectrograph, visit.visit) and visit.role != "excluded":
             raise ValueError(f"{where} is {visit.role} but the exclusions table skips it")
+        if exclusions.unread(spectrograph, visit.visit) and (visit.readOnN or visit.role == "measured"):
+            raise ValueError(f"{where}: its raw carries no signal (exclusions.unread), so it must be hidden")
         if visit.role == "interrupt" and visit.visit not in warmUpEnds:
             raise ValueError(f"{where}: an interrupt must be at a warm-up end {warmUpEnds}")
         if visit.role == "measured" and visit.collection is None:
