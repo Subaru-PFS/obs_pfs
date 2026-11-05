@@ -41,11 +41,12 @@ from .grids import expandParameters
 from .models import ModelFormBase
 from .state import DOSE_SOURCES, SECONDS_PER_DAY, IntegratedVisit, PersistenceState
 
-__all__ = ("FLAG_DOSE_MASKED", "FLAG_UNMODELLED", "FLAG_DOSE_INVALID", "ESTIMATORS",
+__all__ = ("FLAG_DOSE_MASKED", "FLAG_UNMODELLED", "FLAG_DOSE_INVALID", "FLAG_DOSE_FILLED", "ESTIMATORS",
            "RampReads", "Exposure", "Idle", "Reset", "Interrupt", "Event", "utrWeights",
            "rampImage", "predict", "rampImageKernel", "advance", "DEFAULT_BAND_ROWS")
 
-#: State flag: a dose pixel was masked (BAD, SAT, CR), so it was not illuminated.
+#: State flag: a dose pixel was masked (the camera's static BAD set, SAT, NO_DATA,
+#: or a BAD run too long to fill), so it was not illuminated.
 FLAG_DOSE_MASKED = 1
 #: State flag: a model parameter is NaN (no value, e.g. a `LabelGrid` pixel in no
 #: group) or the model is BAD here, so it was not illuminated. Infinite values are
@@ -53,6 +54,9 @@ FLAG_DOSE_MASKED = 1
 FLAG_UNMODELLED = 2
 #: State flag: a dose pixel was not finite, so it was not illuminated.
 FLAG_DOSE_INVALID = 4
+#: State flag: a dose pixel was BAD in that ramp only and its charge was filled
+#: from its neighbours along the trace; it was illuminated with that estimate.
+FLAG_DOSE_FILLED = 8
 
 #: How ISR forms an image from a ramp's reads.
 ESTIMATORS = ("utr", "cds")
@@ -222,7 +226,11 @@ class Exposure:
         How a measured dose was formed; the release predicted over these
         reads is removed from it. `None` takes the dose as new light.
     mask : `np.ndarray`, optional
-        ``(H, W)`` bool, True where the dose is unusable (BAD, SAT, CR).
+        ``(H, W)`` bool, True where the dose is unusable: not illuminated,
+        flagged `FLAG_DOSE_MASKED`.
+    filled : `np.ndarray`, optional
+        ``(H, W)`` bool, True where the charge is an estimate filled from the
+        pixel's neighbours: illuminated, flagged `FLAG_DOSE_FILLED`.
     """
 
     visit: int
@@ -233,6 +241,7 @@ class Exposure:
     efficiency: float = 1.0
     ramp: Optional[RampReads] = None
     mask: Optional[np.ndarray] = None
+    filled: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         if self.source not in DOSE_SOURCES:
@@ -416,8 +425,10 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int, thre
         return
     if event.charge.shape != shape:
         raise ValueError(f"visit {event.visit}: dose is {event.charge.shape}, the state {shape}")
-    if event.mask is not None and event.mask.shape != shape:
-        raise ValueError(f"visit {event.visit}: mask is {event.mask.shape}, the state {shape}")
+    for name in ("mask", "filled"):
+        plane = getattr(event, name)
+        if plane is not None and plane.shape != shape:
+            raise ValueError(f"visit {event.visit}: {name} is {plane.shape}, the state {shape}")
 
     kernel = None if event.ramp is None else rampImageKernel(tau, event.ramp, state.mjd)
     toStart = _decayFactor(tau, (event.start - state.mjd)*SECONDS_PER_DAY)
@@ -449,6 +460,8 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int, thre
         flags[invalid] |= FLAG_DOSE_INVALID
         flags[masked] |= FLAG_DOSE_MASKED
         flags[unmodelled] |= FLAG_UNMODELLED
+        if event.filled is not None:
+            flags[np.asarray(event.filled[rows], dtype=bool)] |= FLAG_DOSE_FILLED
 
     _forBands(shape[0], bandRows, threads, work)
     state.mjd = end

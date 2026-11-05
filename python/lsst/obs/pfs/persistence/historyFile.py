@@ -25,6 +25,14 @@ gives each visit's events, reading doses only for the visits that need them,
 so a night can be carried forward one visit at a time. A read-out ramp takes
 its read 0 and illumination window from a `VisitTiming`; a hidden exposure
 takes its window from the registry.
+
+A dose's pixels BAD in that ramp only are filled along the trace
+(`Dose.withFill`). The camera's static BAD set is what the latest CDS lamp
+dose flags: ISR's per-ramp detectors (cosmic rays, ASIC glitches, telegraph
+pixels) run on UTR ramps only, so a lamp dose carries the static set and
+nothing else. A visit before the history's first lamp dose takes that one's.
+A dose with more than ``maxOneOffFraction`` of its frame BAD beyond the static
+set is refused, unless the exclusions table accepts it (`exclusions.maskAccepted`).
 """
 
 from __future__ import annotations
@@ -33,8 +41,10 @@ import csv
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
+import numpy as np
+
 from . import exclusions
-from .dose import IDLE_EFFICIENCY, Dose
+from .dose import IDLE_EFFICIENCY, MAX_ONE_OFF_FRACTION, Dose
 from .engine import Event, Exposure, Interrupt, Reset
 from .state import SECONDS_PER_DAY
 
@@ -46,6 +56,9 @@ HISTORY_ROLES = ("interrupt", "measured", "templated", "zero", "undosed", "exclu
 #: How far a templated visit's ``scale`` may be from the lamp-time ratio times
 #: the idle efficiency: the CSV writes it to five decimals.
 _SCALE_TOLERANCE = 1.0e-5
+
+#: Visit types whose doses are lamp exposures (CDS).
+_LAMP_TYPES = ("flat", "comparison")
 
 
 @dataclass(frozen=True)
@@ -177,16 +190,34 @@ class HistoryEvents:
         ``doses(visit)`` gives a measured `HistoryVisit`'s `Dose`.
     timing : `VisitTiming`
         Read 0 and the illumination window of read-out ramps.
+    maxOneOffFraction : `float`
+        The largest fraction of a frame BAD beyond the static set a dose may
+        carry.
+
+    Attributes
+    ----------
+    clipped : `list` [(`int`, `float`)]
+        Hidden exposures cut short at the next visit: (visit, seconds off).
+    staticFrom : `list` [(`int`, `float`)]
+        The lamp doses the static BAD set was taken from: (visit, fraction of
+        the frame).
+    filledFractions : `list` [(`int`, `float`)]
+        Each dose's fraction of the frame filled: (visit, fraction).
     """
 
     def __init__(self, history: Sequence[HistoryVisit], spectrograph: int,
-                 doses: Callable[[HistoryVisit], Dose], timing: VisitTiming):
+                 doses: Callable[[HistoryVisit], Dose], timing: VisitTiming,
+                 maxOneOffFraction: float = MAX_ONE_OFF_FRACTION):
         self.history = list(history)
         self.spectrograph = spectrograph
         self.doses = doses
         self.timing = timing
+        self.maxOneOffFraction = maxOneOffFraction
         self.clipped: List[Tuple[int, float]] = []
+        self.staticFrom: List[Tuple[int, float]] = []
+        self.filledFractions: List[Tuple[int, float]] = []
         self._byVisit = {visit.visit: visit for visit in self.history}
+        self._static: Optional[np.ndarray] = None
 
     def __iter__(self) -> Iterator[Tuple[HistoryVisit, List[Event]]]:
         """Each visit and its events, in time order.
@@ -243,12 +274,52 @@ class HistoryEvents:
                 self.clipped.append((visit.visit, event.duration - kept))
 
     def _measured(self, visit: HistoryVisit, read0: float) -> Exposure:
+        dose = self._filled(visit, self._dose(visit), measured=True)
+        start, duration = self.timing.illumination(visit)
+        return Exposure(visit.visit, start, duration, dose.charge, "measured", 1.0,
+                        ramp=dose.ramp(read0), mask=dose.mask, filled=dose.filled)
+
+    def _dose(self, visit: HistoryVisit) -> Dose:
         dose = self.doses(visit)
         if dose.visit != visit.visit:
             raise ValueError(f"asked for the dose of visit {visit.visit}, got visit {dose.visit}'s")
-        start, duration = self.timing.illumination(visit)
-        return Exposure(visit.visit, start, duration, dose.charge, "measured", 1.0,
-                        ramp=dose.ramp(read0), mask=dose.mask)
+        return dose
+
+    def _filled(self, visit: HistoryVisit, dose: Dose, measured: bool) -> Dose:
+        """``dose`` with its one-off BAD pixels filled, for ``visit``'s events.
+
+        A measured lamp dose within the guard becomes the static set.
+        """
+        if dose.fillable is None:
+            return dose
+        lamp = measured and dose.estimator == "cds"
+        if self._static is None:
+            self._static = self._firstLampStatic() if not lamp else dose.fillable
+        fraction = dose.oneOffFraction(self._static)
+        if fraction > self.maxOneOffFraction and not exclusions.maskAccepted(self.spectrograph, dose.visit):
+            raise ValueError(
+                f"visit {dose.visit} (n{self.spectrograph}): {100*fraction:.2f}% of the frame is BAD beyond "
+                f"the static set (guard {100*self.maxOneOffFraction:.1f}%); report it to Data + Eval: "
+                "hide it (exclusions.unread) or accept it (exclusions.maskAccepted)")
+        if lamp and fraction <= self.maxOneOffFraction:
+            self._static = dose.fillable
+            if not self.staticFrom or self.staticFrom[-1][0] != dose.visit:
+                self.staticFrom.append((dose.visit, float(np.mean(dose.fillable))))
+        filled = dose.withFill(self._static)
+        self.filledFractions.append((visit.visit, float(np.mean(filled.filled))))
+        return filled
+
+    def _firstLampStatic(self) -> np.ndarray:
+        """The static set of the history's first measured lamp dose."""
+        for visit in self.history:
+            if visit.role == "measured" and visit.obsType in _LAMP_TYPES:
+                dose = self._dose(visit)
+                if dose.estimator != "cds" or dose.fillable is None:
+                    raise ValueError(f"visit {visit.visit}: a lamp dose must be CDS with its mask planes, "
+                                     "to give the static BAD set")
+                self.staticFrom.append((visit.visit, float(np.mean(dose.fillable))))
+                return dose.fillable
+        raise ValueError(f"n{self.spectrograph}: no measured lamp dose to take the static BAD set from")
 
     def _hidden(self, visit: HistoryVisit) -> Exposure:
         efficiency = IDLE_EFFICIENCY[self.spectrograph]
@@ -259,9 +330,9 @@ class HistoryEvents:
         if abs(ratio*efficiency - visit.scale) > _SCALE_TOLERANCE:
             raise ValueError(f"visit {visit.visit}: scale {visit.scale} is not the lamp-time ratio "
                              f"{ratio:.6f} times the idle efficiency {efficiency}")
-        dose = self.doses(template).scaled(ratio)
+        dose = self._filled(visit, self._dose(template), measured=False).scaled(ratio)
         return Exposure(visit.visit, visit.start, visit.lampTime, dose.charge, "templated", efficiency,
-                        mask=dose.mask)
+                        mask=dose.mask, filled=dose.filled)
 
     def summary(self) -> Dict[str, object]:
         """Visits and seconds of light by role, their fractions, and the undosed visits.

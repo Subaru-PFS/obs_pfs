@@ -14,7 +14,7 @@ import numpy as np
 import lsst.afw.image as afwImage
 import lsst.utils.tests
 
-from lsst.obs.pfs.persistence.dose import DOSE_MASK_PLANES, IDLE_EFFICIENCY, Dose
+from lsst.obs.pfs.persistence.dose import DOSE_MASK_PLANES, IDLE_EFFICIENCY, MAX_FILL_GAP, Dose
 from lsst.obs.pfs.persistence.engine import RampReads, rampImageKernel
 from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
 from lsst.obs.pfs.persistence.models import SumOfExponentials
@@ -98,6 +98,98 @@ class DoseFromExposureTestCase(lsst.utils.tests.TestCase):
         self.assertEqual((half.visit, half.reads, half.estimator, half.frame),
                          (dose.visit, dose.reads, dose.estimator, dose.frame))
         self.assertFalse(np.shares_memory(half.charge, dose.charge))
+
+
+def _traced(masks=()):
+    """A dose smooth along the trace (image y, linear) and structured across it (x, quadratic)."""
+    exposure = _exposure(masks=masks)
+    y, x = np.indices(SHAPE)
+    exposure.image.array[:] = 1000.0 + 100.0*y + 7.0*(x - 13.0)**2
+    return Dose.fromExposure(exposure)
+
+
+class FillTestCase(lsst.utils.tests.TestCase):
+    """A pixel BAD in one ramp only gets the light its neighbours along the trace saw.
+
+    The dose there is the light that fell on the pixel: a flag raised by the
+    readout (ASIC glitch, telegraph noise) put no charge in it, and ISR
+    replaced a cosmic ray's value. The camera's static BAD set (defects)
+    and pixels with no usable value (SAT, NO_DATA) stay masked.
+    """
+
+    def setUp(self):
+        self.none = np.zeros(SHAPE, dtype=bool)
+
+    def testFillablePixels(self):
+        masks = [("BAD", (1, 2)), ("CR", (3, 4)), ("BAD", (3, 4)), ("SAT", (5, 6)), ("BAD", (5, 6)),
+                 ("NO_DATA", (7, 8)), ("BAD", (7, 8)), ("CR", (9, 10))]
+        dose = _traced(masks)
+        expected = np.zeros(SHAPE, dtype=bool)
+        expected[1, 2] = expected[3, 4] = expected[9, 10] = True
+        np.testing.assert_array_equal(dose.fillable, expected)
+        self.assertIsNone(dose.filled)
+        self.assertNotIn(MAX_FILL_GAP, (0, 1))
+
+    def testIsolatedPixelIsTheMeanOfThoseAboveAndBelow(self):
+        dose = _traced([("BAD", (5, 6))])
+        filled = dose.withFill(self.none)
+        self.assertEqual(filled.charge[5, 6], 0.5*(dose.charge[4, 6] + dose.charge[6, 6]))
+        self.assertNotEqual(filled.charge[5, 6], 0.5*(dose.charge[5, 5] + dose.charge[5, 7]))
+        self.assertFalse(filled.mask.any())
+        expected = np.zeros(SHAPE, dtype=bool)
+        expected[5, 6] = True
+        np.testing.assert_array_equal(filled.filled, expected)
+        others = ~expected
+        np.testing.assert_array_equal(filled.charge[others], dose.charge[others])
+        self.assertEqual(filled.charge.dtype, np.float32)
+
+    def testRunsAlongTheTraceAreInterpolatedLinearly(self):
+        dose = _traced([("BAD", (y, 3)) for y in range(8, 8 + MAX_FILL_GAP)])
+        filled = dose.withFill(self.none)
+        y = np.arange(8, 8 + MAX_FILL_GAP)
+        np.testing.assert_allclose(filled.charge[y, 3], 1000.0 + 100.0*y + 7.0*(3 - 13.0)**2, rtol=1e-6)
+        self.assertTrue(filled.filled[y, 3].all())
+        self.assertFalse(filled.mask.any())
+
+    def testLongerRunsStayMasked(self):
+        run = [("BAD", (y, 3)) for y in range(8, 8 + MAX_FILL_GAP + 1)]
+        filled = _traced(run).withFill(self.none)
+        self.assertFalse(filled.filled.any())
+        self.assertTrue(filled.mask[8:8 + MAX_FILL_GAP + 1, 3].all())
+
+    def testStaticPixelsStayMasked(self):
+        # (5, 6) is a defect; (6, 6), BAD in this ramp only, is filled from (4, 6) and (7, 6).
+        dose = _traced([("BAD", (5, 6)), ("BAD", (6, 6))])
+        static = np.zeros(SHAPE, dtype=bool)
+        static[5, 6] = True
+        filled = dose.withFill(static)
+        self.assertTrue(filled.mask[5, 6])
+        self.assertFalse(filled.filled[5, 6])
+        self.assertTrue(filled.filled[6, 6])
+        self.assertAlmostEqual(filled.charge[6, 6], 1000.0 + 600.0 + 7.0*49.0, places=3)
+        self.assertEqual(filled.charge[5, 6], dose.charge[5, 6])
+
+    def testSaturatedAndNoDataStayMasked(self):
+        filled = _traced([("SAT", (5, 6)), ("BAD", (5, 6)), ("NO_DATA", (9, 2))]).withFill(self.none)
+        self.assertTrue(filled.mask[5, 6] and filled.mask[9, 2])
+        self.assertFalse(filled.filled.any())
+
+    def testRunsAtTheEdgeStayMasked(self):
+        filled = _traced([("BAD", (0, 2)), ("BAD", (SHAPE[0] - 1, 2))]).withFill(self.none)
+        self.assertFalse(filled.filled.any())
+        self.assertTrue(filled.mask[0, 2] and filled.mask[SHAPE[0] - 1, 2])
+
+    def testOneOffFraction(self):
+        dose = _traced([("BAD", (1, 1)), ("BAD", (2, 2)), ("CR", (3, 3)), ("SAT", (4, 4))])
+        static = np.zeros(SHAPE, dtype=bool)
+        static[1, 1] = True
+        self.assertEqual(dose.oneOffFraction(static), 2/np.prod(SHAPE))
+
+    def testScaledKeepsTheFill(self):
+        filled = _traced([("BAD", (5, 6))]).withFill(self.none)
+        half = filled.scaled(0.5)
+        np.testing.assert_array_equal(half.filled, filled.filled)
+        np.testing.assert_array_equal(half.mask, filled.mask)
 
 
 class IdleEfficiencyTestCase(lsst.utils.tests.TestCase):

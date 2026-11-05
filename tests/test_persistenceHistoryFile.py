@@ -15,7 +15,7 @@ import numpy as np
 
 import lsst.utils.tests
 
-from lsst.obs.pfs.persistence.dose import IDLE_EFFICIENCY, Dose
+from lsst.obs.pfs.persistence.dose import IDLE_EFFICIENCY, MAX_ONE_OFF_FRACTION, Dose
 from lsst.obs.pfs.persistence.engine import Exposure, Interrupt, Reset
 from lsst.obs.pfs.persistence.historyFile import HISTORY_ROLES, HistoryEvents, readHistory
 from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
@@ -283,6 +283,126 @@ class HistoryEventsTestCase(_Case):
         self.assertAlmostEqual(summary["zeroFraction"], 70.007/total, places=12)
         self.assertAlmostEqual(summary["undosedFraction"], 5.0/total, places=12)
         self.assertEqual(summary["undosedVisits"], [152511])
+
+
+class _FillDoses:
+    """Doses that say which pixels are fillable: lamps CDS, science UTR.
+
+    Every dose has the static set (BAD in each); science doses add their own
+    one-off pixels, ``oneOffs[visit]``.
+    """
+
+    def __init__(self, static, oneOffs=None):
+        self.static = static
+        self.oneOffs = oneOffs or {}
+        self.calls = []
+
+    def __call__(self, visit):
+        self.calls.append(visit.visit)
+        y, x = np.indices(SHAPE)
+        charge = np.asarray(1000.0 + 100.0*y + 7.0*(x - 3.0)**2, dtype=np.float32)
+        fillable = np.zeros(SHAPE, dtype=bool)
+        for pixel in self.static.get(visit.visit, self.static[None]) + self.oneOffs.get(visit.visit, []):
+            fillable[pixel] = True
+        lamp = visit.obsType in ("flat", "comparison")
+        return Dose(visit=visit.visit, charge=charge, mask=fillable.copy(), reads=(0, 6) if lamp else (2, 3),
+                    estimator="cds" if lamp else "utr", frame=7.00762, fillable=fillable)
+
+
+def _lampAfter(rows):
+    """``rows`` plus a measured arc and a science visit after 152800."""
+    return rows + [
+        _row(152810, "measured", "comparison", start=5000.0, exptime=46.847, lampTime=46.866,
+             collection="run/c", lampKey="Ne_eng"),
+        _row(152820, "measured", "science", start=6000.0, exptime=900.0, lampTime=900.0,
+             collection="run/d"),
+    ]
+
+
+class FillTestCase(_Case):
+    """Pixels BAD in one ramp only are filled; the camera's static set stays masked.
+
+    The static set is what the latest CDS lamp dose flags (ISR's per-ramp
+    detectors run on UTR ramps only, so a lamp dose carries nothing else); a
+    visit before the history's first lamp dose takes that one's.
+    """
+
+    def events(self, history, doses, spectrograph=1, maxOneOffFraction=0.03):
+        return HistoryEvents(history, spectrograph=spectrograph, doses=doses, timing=_Timing(),
+                             maxOneOffFraction=maxOneOffFraction)
+
+    def testOneOffPixelsAreFilledAndFlagged(self):
+        history = self.read()
+        doses = _FillDoses({None: [(1, 2)]}, {152800: [(3, 4)]})
+        byVisit = {visit.visit: evs for visit, evs in self.events(history, doses)}
+        _, exposure = byVisit[152800]
+        static = np.zeros(SHAPE, dtype=bool)
+        static[1, 2] = True
+        np.testing.assert_array_equal(exposure.mask, static)
+        oneOff = np.zeros(SHAPE, dtype=bool)
+        oneOff[3, 4] = True
+        np.testing.assert_array_equal(exposure.filled, oneOff)
+        dose = doses(history[11])
+        self.assertEqual(exposure.charge[3, 4], 0.5*(dose.charge[2, 4] + dose.charge[4, 4]))
+        _, lamp = byVisit[152423]
+        np.testing.assert_array_equal(lamp.mask, static)
+        self.assertFalse(lamp.filled.any())
+
+    def testBeforeTheFirstLampDoseTheStaticSetIsThatOnes(self):
+        history = self.read()
+        doses = _FillDoses({None: [(1, 2)]}, {152800: [(3, 4)]})
+        _, exposure = self.events(history, doses).events(history[11])
+        self.assertEqual(doses.calls, [152800, 152423])
+        self.assertTrue(exposure.mask[1, 2])
+        self.assertTrue(exposure.filled[3, 4])
+
+    def testTheStaticSetFollowsTheLatestLampDose(self):
+        # A defect appears from 152810 on: masked in 152820, not filled.
+        history = self.read(_lampAfter(_rows()))
+        doses = _FillDoses({None: [(1, 2)], 152810: [(1, 2), (0, 5)], 152820: [(1, 2), (0, 5)]})
+        events = self.events(history, doses)
+        byVisit = {visit.visit: evs for visit, evs in events}
+        _, exposure = byVisit[152820]
+        self.assertTrue(exposure.mask[0, 5] and exposure.mask[1, 2])
+        self.assertFalse(exposure.filled.any())
+        self.assertEqual([visit for visit, _ in events.staticFrom], [152423, 152810])
+        self.assertEqual(events.staticFrom[1][1], 2/np.prod(SHAPE))
+
+    def testFilledFractionsAreRecorded(self):
+        history = self.read()
+        events = self.events(history, _FillDoses({None: [(1, 2)]}, {152800: [(3, 4)]}))
+        list(events)
+        # The templated 152446 is 152423's dose, filled against the static set at its time.
+        self.assertEqual(events.filledFractions, [(152423, 0.0), (152446, 0.0), (152800, 1/np.prod(SHAPE))])
+
+    def testADoseFarOverTheStaticSetIsRefused(self):
+        history = self.read()
+        doses = _FillDoses({None: [(1, 2)]}, {152800: [(3, 4), (4, 4)]})      # 4.2% one-off
+        with self.assertRaisesRegex(ValueError, "152800.*Data \\+ Eval"):
+            list(self.events(history, doses))
+
+    def testAnAcceptedDoseIsFilled(self):
+        rows = _rows()
+        rows[11]["visit"] = 152587                       # accepted on n3 and n4 (exclusions.maskAccepted)
+        history = readHistory(_write(rows, self.directory), spectrograph=4)
+        doses = _FillDoses({None: [(1, 2)]}, {152587: [(3, 4), (4, 4)]})
+        _, exposure = self.events(history, doses, spectrograph=4).events(history[11])
+        self.assertTrue(exposure.filled[3, 4] and exposure.filled[4, 4])
+
+    def testAFaultyLampDoseDoesNotBecomeTheStaticSet(self):
+        history = self.read(_lampAfter(_rows()))
+        doses = _FillDoses({None: [(1, 2)], 152810: [(1, 2), (0, 5), (0, 6)]})
+        with self.assertRaisesRegex(ValueError, "152810"):
+            list(self.events(history, doses))
+
+    def testDosesWithoutFillInformationAreUsedAsTheyAre(self):
+        history = self.read()
+        events = HistoryEvents(history, spectrograph=1, doses=_Doses(), timing=_Timing())
+        _, exposure = events.events(history[3])
+        self.assertIsNone(exposure.filled)
+
+    def testDefaultGuard(self):
+        self.assertEqual(MAX_ONE_OFF_FRACTION, 0.02)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

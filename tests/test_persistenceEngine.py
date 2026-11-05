@@ -5,17 +5,19 @@ easy to get wrong: a measured dose includes release from earlier exposures,
 so the release the model predicts over that ramp (the quantity the correction
 subtracts) comes off before the remainder fills the traps. Hidden exposures
 fill them at the camera's idle capture efficiency; masked or unmodelled
-pixels are not illuminated and are flagged.
+pixels are not illuminated and are flagged, and filled ones (a dose estimated
+from its neighbours) are illuminated and flagged.
 """
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
 import lsst.utils.tests
 
 from lsst.obs.pfs.persistence.engine import (
-    FLAG_DOSE_INVALID, FLAG_DOSE_MASKED, FLAG_UNMODELLED, Exposure, Idle, Interrupt, RampReads,
-    Reset, advance, predict, rampImage, rampImageKernel, utrWeights)
+    FLAG_DOSE_FILLED, FLAG_DOSE_INVALID, FLAG_DOSE_MASKED, FLAG_UNMODELLED, Exposure, Idle, Interrupt,
+    RampReads, Reset, advance, predict, rampImage, rampImageKernel, utrWeights)
 from lsst.obs.pfs.persistence.fit import trappedFromStimulus
 from lsst.obs.pfs.persistence.grids import BlockGrid, LabelGrid, Parameter
 from lsst.obs.pfs.persistence.history import Stimulus, integrateHistory
@@ -186,6 +188,24 @@ class AdvanceTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(got.trapped[:, mask].any())
         self.assertTrue(got.trapped[:, ~mask].all())
         np.testing.assert_array_equal(got.flags & FLAG_DOSE_MASKED != 0, mask)
+
+    def testFilledPixelsAreIlluminatedAndFlagged(self):
+        # A filled dose pixel (BAD in that ramp only, its charge estimated from its neighbours) is
+        # illuminated like any other, and the state records that its dose was estimated.
+        filled = np.zeros(SHAPE, dtype=bool)
+        filled[3, 4] = filled[10, 0] = True
+        exposure = Exposure(visit=1, start=START, duration=30.0, charge=_charge(), source="measured")
+        plain = advance(_state(), _model(), [exposure], until=START + 100.0/DAY)
+        got = advance(_state(), _model(), [replace(exposure, filled=filled)], until=START + 100.0/DAY)
+        np.testing.assert_array_equal(got.trapped, plain.trapped)
+        np.testing.assert_array_equal(got.flags, np.where(filled, FLAG_DOSE_FILLED, 0))
+        self.assertNotIn(FLAG_DOSE_FILLED, (FLAG_DOSE_MASKED, FLAG_UNMODELLED, FLAG_DOSE_INVALID))
+
+    def testFilledMaskMustMatchTheState(self):
+        with self.assertRaises(ValueError):
+            advance(_state(), _model(), [Exposure(visit=1, start=START, duration=30.0, charge=_charge(),
+                                                  source="measured", filled=np.zeros((2, 2), dtype=bool))],
+                    until=START + 100.0/DAY)
 
     def testInvalidDosePixelsAreNotIlluminatedAndAreFlagged(self):
         charge = _charge()

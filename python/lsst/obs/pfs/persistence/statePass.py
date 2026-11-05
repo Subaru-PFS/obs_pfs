@@ -24,7 +24,7 @@ from typing import Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .dose import Dose
+from .dose import MAX_FILL_GAP, Dose
 from .engine import Event, Exposure, Interrupt, Reset
 from .historyFile import HistoryEvents, HistoryVisit, readHistory
 from .state import SECONDS_PER_DAY, PersistenceState
@@ -252,6 +252,8 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
         history=os.path.abspath(args.history), doseSummary=events.summary(),
         timing=dict(stampAfterReadZero=timing.stampAfterReadZero, lightDelays=timing.lightDelays,
                     margin=timing.margin),
+        doseFill=dict(maxGap=MAX_FILL_GAP, maxOneOffFraction=events.maxOneOffFraction,
+                      staticFrom="the latest measured CDS lamp dose"),
         command=" ".join([os.path.basename(sys.argv[0])] + list(argv if argv is not None else sys.argv[1:])))
 
     final = runStatePass(events, model, state, task, store, writeStatesFor=args.statesFor,
@@ -259,6 +261,13 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
     log.info("integrated %d visits; flags set on %d pixels", len(final.visits), int((final.flags != 0).sum()))
     if events.clipped:
         log.info("hidden exposures clipped at the next visit (visit, seconds): %s", events.clipped)
+    log.info("static BAD set from lamp doses (visit, fraction): %s",
+             [(visit, round(fraction, 5)) for visit, fraction in events.staticFrom])
+    if events.filledFractions:
+        fractions = np.array([fraction for _, fraction in events.filledFractions])
+        worst = events.filledFractions[int(np.argmax(fractions))]
+        log.info("dose pixels filled: median %.5f, max %.5f (visit %d) of the frame, over %d doses",
+                 np.median(fractions), worst[1], worst[0], len(fractions))
     if timing.borrowed:
         log.info("nights whose frame grid came from other nights' darks: %s", timing.borrowed)
     if timing.ambiguous:
