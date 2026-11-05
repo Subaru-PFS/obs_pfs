@@ -232,11 +232,27 @@ class HistoryEventsTestCase(_Case):
                 self.assertIsNone(exposure.charge)
 
     def testUndosedIsAReadOutZero(self):
+        # Read out, so timed like a measured visit: its light never precedes its read 0.
         visit = self.history[7]
         reset, exposure = self.eventsOf(7)
         self.assertEqual(reset, Reset(self.timing.readZero(visit)))
+        start, _ = self.timing.illumination(visit)
         self.assertEqual((exposure.start, exposure.duration, exposure.source, exposure.efficiency),
-                         (visit.start, 5.0, "zero", 1.0))
+                         (start, 5.0, "zero", 1.0))
+        self.assertGreaterEqual(exposure.time, reset.time)
+
+    def testHiddenLightRunningIntoTheNextRampIsClipped(self):
+        # Registry times are good to a few seconds; the next ramp's read 0 comes first.
+        rows = _rows()
+        rows[6]["start"] = f"{T0 + 3400.0 - 1.0 - 58.0:.3f}"     # 60 s of sky ending 2 s into 152511's read 0
+        history = self.read(rows)
+        events = HistoryEvents(history, spectrograph=1, doses=self.doses, timing=_Timing())
+        byVisit = dict((visit.visit, evs) for visit, evs in events)
+        (hidden,) = byVisit[152500]
+        read0 = _Timing().readZero(history[7])
+        self.assertAlmostEqual(hidden.start + hidden.duration/SECONDS_PER_DAY, read0, places=9)
+        self.assertEqual([visit for visit, _ in events.clipped], [152500])
+        self.assertAlmostEqual(events.clipped[0][1], 2.0, places=3)
 
     def testDosesAreReadOnlyWhenNeeded(self):
         for index in (0, 1, 2, 5, 6, 7, 8, 9, 10):

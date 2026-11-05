@@ -183,12 +183,27 @@ class HistoryEvents:
         self.spectrograph = spectrograph
         self.doses = doses
         self.timing = timing
+        self.clipped: List[Tuple[int, float]] = []
         self._byVisit = {visit.visit: visit for visit in self.history}
 
     def __iter__(self) -> Iterator[Tuple[HistoryVisit, List[Event]]]:
-        """Each visit and its events, in time order."""
-        for visit in self.history:
-            yield visit, self.events(visit)
+        """Each visit and its events, in time order.
+
+        A hidden exposure is timed by the registry, good to a few seconds,
+        while the next read-out ramp's read 0 is on the camera's clock; one
+        that would run into the next visit's first event ends there instead,
+        and is listed in `clipped` with the seconds taken off.
+        """
+        visits = iter(self.history)
+        current = next(visits, None)
+        events = self.events(current) if current is not None else []
+        while current is not None:
+            following = next(visits, None)
+            nextEvents = self.events(following) if following is not None else []
+            if nextEvents:
+                self._clip(current, events, min(e.time for e in nextEvents))
+            yield current, events
+            current, events = following, nextEvents
 
     def events(self, visit: HistoryVisit) -> List[Event]:
         """The events ``visit`` gives, in time order."""
@@ -208,10 +223,22 @@ class HistoryEvents:
         if role == "measured":
             events.append(self._measured(visit, read0))
         elif role in ("undosed", "zero"):
-            events.append(Exposure(visit.visit, visit.start, visit.lightSeconds, None, "zero"))
+            start, _ = self.timing.illumination(visit)
+            events.append(Exposure(visit.visit, start, visit.lightSeconds, None, "zero"))
         elif role == "templated":
             raise ValueError(f"visit {visit.visit} is templated but n read it out")
         return events
+
+    def _clip(self, visit: HistoryVisit, events: List[Event], limit: float) -> None:
+        for i, event in enumerate(events):
+            if not isinstance(event, Exposure) or event.ramp is not None or visit.readOnN:
+                continue
+            end = event.start + event.duration/SECONDS_PER_DAY
+            if end > limit:
+                kept = max((limit - event.start)*SECONDS_PER_DAY, 0.0)
+                events[i] = Exposure(event.visit, event.start, kept, event.charge, event.source,
+                                     event.efficiency, mask=event.mask)
+                self.clipped.append((visit.visit, event.duration - kept))
 
     def _measured(self, visit: HistoryVisit, read0: float) -> Exposure:
         dose = self.doses(visit)
