@@ -317,6 +317,14 @@ class AdvanceTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(got.flags.any())
         self.assertEqual(got.provenance["interrupts"], [{"mjd": START + 1.0/DAY, "kind": "warmup"}])
 
+    def testHistoryStartEmptiesTheTraps(self):
+        # A history that starts with no warm-up before it assumes the state is zero there.
+        state = _state(np.full((len(TAU),) + SHAPE, 10.0, dtype=np.float32))
+        got = advance(state, _model(), [Interrupt(time=START + 1.0/DAY, kind="start")],
+                      until=START + 2.0/DAY)
+        self.assertFalse(got.trapped.any())
+        self.assertEqual(got.provenance["interrupts"], [{"mjd": START + 1.0/DAY, "kind": "start"}])
+
     def testLeakMarksTheStateUnreliable(self):
         state = _state(np.full((len(TAU),) + SHAPE, 10.0, dtype=np.float32))
         got = advance(state, _model(), [Interrupt(time=START + 1.0/DAY, kind="leak")],

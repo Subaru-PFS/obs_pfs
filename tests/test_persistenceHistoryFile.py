@@ -148,9 +148,17 @@ class ReadHistoryTestCase(_Case):
             readHistory(_write(rows, self.directory), spectrograph=4)
 
     def testInterruptMustBeAWarmUpEnd(self):
+        # Past the history's start, an interrupt is a warm-up end.
         rows = _rows()
-        rows[1]["visit"] = 152315
+        rows[2]["role"] = "interrupt"
         self.checkRefused(rows)
+
+    def testTheHistoryMayStartAnywhere(self):
+        # Its first row may be an interrupt at any visit: the state is assumed zero there.
+        rows = _rows()
+        rows[1]["visit"] = 148200
+        rows[1]["note"] = "history start, no warm-up recorded: state zero assumed"
+        self.assertEqual(self.read(rows)[1].role, "interrupt")
 
     def testTemplatedNeedsAMeasuredTemplateAndScale(self):
         for key, value in (("template", ""), ("scale", ""), ("template", 152400)):
@@ -191,6 +199,14 @@ class HistoryEventsTestCase(_Case):
         visit = self.history[1]
         read0 = self.timing.readZero(visit)
         self.assertEqual(self.eventsOf(1), [Interrupt(read0, "warmup"), Reset(read0)])
+
+    def testHistoryStartIsAStartInterrupt(self):
+        rows = _rows()
+        rows[1]["visit"] = 148200
+        history = self.read(rows)
+        events = HistoryEvents(history, spectrograph=1, doses=self.doses, timing=_Timing())
+        read0 = _Timing().readZero(history[1])
+        self.assertEqual(events.events(history[1]), [Interrupt(read0, "start"), Reset(read0)])
 
     def testRampsWithoutLightReset(self):
         for index in (2, 8, 10):

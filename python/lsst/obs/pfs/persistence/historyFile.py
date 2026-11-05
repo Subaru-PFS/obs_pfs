@@ -8,7 +8,8 @@ seconds of lamp light (or the exposure time); ``onN`` is 1 when n read the
 visit out. Each visit's role says what it does to the traps:
 
 =============  ================================================================
-``interrupt``  a warm-up end: the state is zero from this ramp's read 0
+``interrupt``  a warm-up end, or the history's start (its first row, when no
+               warm-up precedes it): the state is zero from this ramp's read 0
 ``measured``   a dose: the ``postISRCCD`` in ``collection``
 ``templated``  hidden lamp light: ``template``'s dose times the lamp-time ratio,
                at the camera's idle efficiency (``scale`` is their product)
@@ -147,13 +148,15 @@ def readHistory(path: str, spectrograph: int) -> List[HistoryVisit]:
     ValueError
         If a role is unknown, the visits are not in time order, a visit the
         exclusions table skips is not ``excluded``, an unread one is not
-        hidden, an interrupt is not at a warm-up end, a measured visit names
-        no collection, or a templated one names no measured template or scale.
+        hidden, an interrupt past the history's first row is not at a warm-up
+        end, a measured visit names no collection, or a templated one names no
+        measured template or scale.
     """
     with open(path, newline="") as fd:
         history = [_parse(row) for row in csv.DictReader(fd)]
     byVisit = {visit.visit: visit for visit in history}
     warmUpEnds = exclusions.warmUpEnds(spectrograph)
+    first = next((visit for visit in history if visit.role != "excluded"), None)
     for previous, visit in zip([None] + history[:-1], history):
         where = f"{path}: visit {visit.visit}"
         if visit.role not in HISTORY_ROLES:
@@ -164,8 +167,9 @@ def readHistory(path: str, spectrograph: int) -> List[HistoryVisit]:
             raise ValueError(f"{where} is {visit.role} but the exclusions table skips it")
         if exclusions.unread(spectrograph, visit.visit) and (visit.readOnN or visit.role == "measured"):
             raise ValueError(f"{where}: its raw carries no signal (exclusions.unread), so it must be hidden")
-        if visit.role == "interrupt" and visit.visit not in warmUpEnds:
-            raise ValueError(f"{where}: an interrupt must be at a warm-up end {warmUpEnds}")
+        if visit.role == "interrupt" and visit is not first and visit.visit not in warmUpEnds:
+            raise ValueError(f"{where}: past the history's start an interrupt must be at a warm-up end "
+                             f"{warmUpEnds}")
         if visit.role == "measured" and visit.collection is None:
             raise ValueError(f"{where} is measured but names no collection")
         if visit.role == "templated":
@@ -251,7 +255,8 @@ class HistoryEvents:
 
         read0 = self.timing.readZero(visit)
         if role == "interrupt":
-            events.append(Interrupt(read0, "warmup"))
+            kind = "warmup" if visit.visit in exclusions.warmUpEnds(self.spectrograph) else "start"
+            events.append(Interrupt(read0, kind))
         events.append(Reset(read0))
         if role == "measured":
             events.append(self._measured(visit, read0))

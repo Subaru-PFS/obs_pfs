@@ -282,7 +282,7 @@ class Reset:
 
 
 #: Interrupt kinds: a warm-up empties the traps; a leak makes the state unreliable.
-INTERRUPT_KINDS = ("warmup", "leak")
+INTERRUPT_KINDS = ("warmup", "start", "leak")
 
 
 @dataclass
@@ -491,7 +491,7 @@ def _reset(state: PersistenceState, model, event: Reset, bandRows: int, threads:
 
 def _interrupt(state: PersistenceState, event: Interrupt) -> None:
     record = {"mjd": event.time, "kind": event.kind}
-    if event.kind == "warmup":
+    if event.kind in ("warmup", "start"):
         state.trapped[:] = 0.0
         state.flags[:] = 0
         state.provenance.setdefault("interrupts", []).append(record)

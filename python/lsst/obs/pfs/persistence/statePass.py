@@ -108,17 +108,17 @@ def _end(events: List[Event]) -> float:
 
 def initialState(history: HistoryEvents, model, modelTag: str, doseTag: str,
                  shape: Tuple[int, int] = (4096, 4096)) -> PersistenceState:
-    """The zero state at the read 0 of the history's first visit, a warm-up end.
+    """The zero state at the read 0 of the history's first visit: a warm-up end, or its start.
 
     Raises
     ------
     ValueError
         If the history's first visit that is not excluded is not an
-        ``interrupt``: a history starts from a known state.
+        ``interrupt``: a history starts from a known or declared state.
     """
     first = next((v for v in history.history if v.role != "excluded"), None)
     if first is None or first.role != "interrupt":
-        raise ValueError(f"the history must start at a warm-up end (an interrupt), not "
+        raise ValueError(f"the history must start with an interrupt (a warm-up end or its start), not "
                          f"{None if first is None else (first.visit, first.role)}")
     tau = np.asarray(model.tau, dtype=float)
     return PersistenceState(trapped=np.zeros((tau.size,) + tuple(shape), dtype=np.float32), tau=tau,
