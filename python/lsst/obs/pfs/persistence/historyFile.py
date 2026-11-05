@@ -264,14 +264,19 @@ class HistoryEvents:
                         mask=dose.mask)
 
     def summary(self) -> Dict[str, object]:
-        """Visits and seconds of light by dose source, the hidden fractions, and the undosed visits."""
-        sources = {"measured": ("measured",), "templated": ("templated",), "zero": ("zero", "undosed")}
+        """Visits and seconds of light by role, their fractions, and the undosed visits.
+
+        ``zero`` counts the zero-dose role (hidden sky, lamps that did not
+        fire); ``undosed`` the read-out visits whose light was not measured,
+        which the engine also integrates as zero doses.
+        """
+        roles = ("measured", "templated", "zero", "undosed")
         summary: Dict[str, object] = {}
-        for source, roles in sources.items():
-            visits = [visit for visit in self.history if visit.role in roles]
-            summary[source] = {"visits": len(visits), "seconds": sum(v.lightSeconds for v in visits)}
-        total = sum(summary[source]["seconds"] for source in sources)
-        summary["templatedFraction"] = summary["templated"]["seconds"]/total if total else 0.0
-        summary["zeroFraction"] = summary["zero"]["seconds"]/total if total else 0.0
-        summary["undosed"] = [visit.visit for visit in self.history if visit.role == "undosed"]
+        for role in roles:
+            visits = [visit for visit in self.history if visit.role == role]
+            summary[role] = {"visits": len(visits), "seconds": sum(v.lightSeconds for v in visits)}
+        total = sum(summary[role]["seconds"] for role in roles)
+        for role in ("templated", "zero", "undosed"):
+            summary[f"{role}Fraction"] = summary[role]["seconds"]/total if total else 0.0
+        summary["undosedVisits"] = [visit.visit for visit in self.history if visit.role == "undosed"]
         return summary

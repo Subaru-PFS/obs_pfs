@@ -272,14 +272,17 @@ class HistoryEventsTestCase(_Case):
         self.assertEqual(visits, [v.visit for v in self.history])
 
     def testSummary(self):
+        # An undosed visit was read out, not hidden: it is counted apart from the zero doses.
         summary = self.events.summary()
         self.assertEqual(summary["measured"], {"visits": 2, "seconds": 46.866 + 900.0})
         self.assertEqual(summary["templated"], {"visits": 1, "seconds": 47.25})
-        self.assertEqual(summary["zero"], {"visits": 3, "seconds": 10.007 + 60.0 + 5.0})
+        self.assertEqual(summary["zero"], {"visits": 2, "seconds": 10.007 + 60.0})
+        self.assertEqual(summary["undosed"], {"visits": 1, "seconds": 5.0})
         total = 46.866 + 900.0 + 47.25 + 10.007 + 60.0 + 5.0
         self.assertAlmostEqual(summary["templatedFraction"], 47.25/total, places=12)
-        self.assertAlmostEqual(summary["zeroFraction"], 75.007/total, places=12)
-        self.assertEqual(summary["undosed"], [152511])
+        self.assertAlmostEqual(summary["zeroFraction"], 70.007/total, places=12)
+        self.assertAlmostEqual(summary["undosedFraction"], 5.0/total, places=12)
+        self.assertEqual(summary["undosedVisits"], [152511])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
