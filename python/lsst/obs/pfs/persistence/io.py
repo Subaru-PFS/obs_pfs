@@ -16,12 +16,22 @@ A state file's layout (`saveState`):
   ``CHECKPNT`` (absent for a start from empty traps), ``STATEMJD`` (for
   reading by eye), ``PERSVER`` (the obs_pfs version that built the state) and
   ``WRITTEN``;
-- ``TRAPPED`` ``(nClass, H, W)`` float32, uncompressed; ``TAU`` float64;
-  ``MJD`` (one float64, the exact time); ``FLAGS`` ``(H, W)`` uint8;
+- the trapped charge ``(nClass, H, W)``, e-, in one of two forms:
+  ``TRAPPEDQ``, quantised at a fixed absolute step (the store's,
+  `STATE_STEP` = 0.1 e-): the nearest integer multiple of the step, int32,
+  RICE_1 tile-compressed, with ``QSTEP`` (the step, e-) in its header, so
+  the charge is the stored value times ``QSTEP``; or ``TRAPPED``, lossless,
+  float32 uncompressed. The two names differ so that a reader knowing only
+  ``TRAPPED`` fails on a quantised file instead of taking its integers for
+  electrons;
+- ``TAU`` float64; ``MJD`` (one float64, the exact time); ``FLAGS``
+  ``(H, W)`` uint8;
 - ``VISITS``: the integrated visits and their dose sources; ``PROVENANCE``.
 
-Arrays are written at their own dtype, so a round trip is bit-for-bit. Files
-are written atomically: to ``.<name>`` in the same directory, then renamed.
+Everything but ``TRAPPEDQ`` round-trips bit-for-bit. The step is
+absolute, so its error is at most half a step in every class of every pixel,
+whatever the charge. Files are written atomically: to ``.<name>`` in the same
+directory, then renamed.
 """
 
 from __future__ import annotations
@@ -30,7 +40,7 @@ import datetime as _dt
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
 from astropy.io import fits
@@ -41,7 +51,12 @@ from .state import IntegratedVisit, PersistenceState
 from .types import PersistenceModel
 
 __all__ = ("saveFits", "loadFits", "saveState", "loadState", "writeAtomic", "provenanceToHdu",
-           "provenanceFromHdu", "packageVersion")
+           "provenanceFromHdu", "packageVersion", "STATE_STEP")
+
+#: The store's quantisation step for trapped charge, e-.
+STATE_STEP = 0.1
+
+_INT32_MAX = np.iinfo(np.int32).max
 
 
 def packageVersion() -> str:
@@ -150,8 +165,53 @@ def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def saveState(path: str | Path, state: PersistenceState) -> None:
-    """Write a `PersistenceState` losslessly and atomically; see the module docs."""
+def _quantised(trapped: np.ndarray, step: float) -> np.ndarray:
+    """``trapped`` as the nearest integer multiples of ``step``, int32, one class at a time."""
+    if not (np.isfinite(step) and step > 0.0):
+        raise ValueError(f"the quantisation step must be positive and finite, got {step}")
+    out = np.empty(trapped.shape, dtype=np.int32)
+    for k, plane in enumerate(trapped):
+        scaled = np.round(np.asarray(plane, dtype=np.float64)/step)
+        bad = ~np.isfinite(scaled)
+        if bad.any():
+            raise ValueError(f"class {k} holds {bad.sum()} non-finite values; "
+                             "a quantised state must be finite")
+        if np.abs(scaled).max(initial=0.0) > _INT32_MAX:
+            raise ValueError(f"class {k} holds {np.abs(plane).max()} e-, beyond int32 at a {step} e- step")
+        out[k] = scaled
+    return out
+
+
+def _trappedHdu(trapped: np.ndarray, step: Optional[float]) -> fits.ImageHDU | fits.CompImageHDU:
+    """``TRAPPED`` (float32, uncompressed), or ``TRAPPEDQ`` quantised at ``step`` (int32, RICE_1)."""
+    if step is None:
+        hdu = fits.ImageHDU(data=trapped, name="TRAPPED")
+        hdu.header["BUNIT"] = "electron"
+        return hdu
+    hdu = fits.CompImageHDU(data=_quantised(trapped, step), name="TRAPPEDQ", compression_type="RICE_1")
+    hdu.header["QSTEP"] = (float(step), "e- per stored unit: charge = value*QSTEP")
+    return hdu
+
+
+def saveState(path: str | Path, state: PersistenceState, step: Optional[float] = None) -> None:
+    """Write a `PersistenceState` atomically; see the module docs.
+
+    Parameters
+    ----------
+    path : `str` or `~pathlib.Path`
+        The file to write.
+    state : `PersistenceState`
+        The state.
+    step : `float`, optional
+        Quantise the trapped charge at this absolute step, e-; `None` writes
+        it losslessly.
+
+    Raises
+    ------
+    ValueError
+        If ``step`` is not positive and finite, or, when quantising, the
+        charge is not finite or too large for int32 at that step.
+    """
     header = fits.Header()
     header["SPECTRO"] = (state.spectrograph, "n camera")
     # String cards carry no comment: a long value continues over CONTINUE cards,
@@ -164,8 +224,7 @@ def saveState(path: str | Path, state: PersistenceState) -> None:
     header["PERSVER"] = state.obsPfsVersion
     header["WRITTEN"] = (_now(), "UTC time written")
 
-    trapped = fits.ImageHDU(data=state.trapped, name="TRAPPED")
-    trapped.header["BUNIT"] = "electron"
+    trapped = _trappedHdu(state.trapped, step)
     tau = fits.ImageHDU(data=np.asarray(state.tau, dtype=np.float64), name="TAU")
     mjd = fits.ImageHDU(data=np.array([state.mjd], dtype=np.float64), name="MJD")
     flags = fits.ImageHDU(data=state.flags, name="FLAGS")
@@ -179,8 +238,16 @@ def saveState(path: str | Path, state: PersistenceState) -> None:
                               provenanceToHdu(state.provenance)]), path)
 
 
+def _trappedFromHdus(hdul: fits.HDUList) -> np.ndarray:
+    """Trapped charge, float32 e-, from ``TRAPPEDQ`` (times its ``QSTEP``) or ``TRAPPED``."""
+    if "TRAPPEDQ" in hdul:
+        hdu = hdul["TRAPPEDQ"]
+        return np.multiply(nativeArray(hdu.data), np.float32(hdu.header["QSTEP"]), dtype=np.float32)
+    return nativeArray(hdul["TRAPPED"].data)
+
+
 def loadState(path: str | Path) -> PersistenceState:
-    """Read a state written by `saveState`."""
+    """Read a state written by `saveState`, quantised or lossless."""
     with fits.open(path, memmap=False) as hdul:
         primary = hdul[0].header
         visitsData = hdul["VISITS"].data
@@ -188,7 +255,7 @@ def loadState(path: str | Path) -> PersistenceState:
             IntegratedVisit(int(visit), str(source))
             for visit, source in zip(visitsData["visit"], visitsData["source"])]
         return PersistenceState(
-            trapped=nativeArray(hdul["TRAPPED"].data),
+            trapped=_trappedFromHdus(hdul),
             tau=nativeArray(hdul["TAU"].data),
             mjd=float(nativeArray(hdul["MJD"].data)[0]),
             spectrograph=int(primary["SPECTRO"]),

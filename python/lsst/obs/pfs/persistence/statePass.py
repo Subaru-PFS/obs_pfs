@@ -27,6 +27,7 @@ import numpy as np
 from .dose import MAX_FILL_GAP, Dose
 from .engine import Event, Exposure, Interrupt, Reset
 from .historyFile import HistoryEvents, HistoryVisit, readHistory
+from .io import STATE_STEP
 from .state import SECONDS_PER_DAY, PersistenceState
 from .store import PersistenceStore
 from .task import PersistenceConfig, PersistenceTask
@@ -206,6 +207,9 @@ def parseArgs(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="start from the latest checkpoint before the first --states-for night "
                              "instead of from zero at the history's warm-up end")
     parser.add_argument("--store", default=PersistenceConfig().storeRoot, help="the engine's store root")
+    parser.add_argument("--lossless", action="store_true",
+                        help=f"write states and checkpoints as float32 instead of at the store's "
+                             f"{STATE_STEP} e- step")
     parser.add_argument("--repo", default="/work/datastore", help="butler repository (read only)")
     parser.add_argument("--raw-collection", dest="rawCollection", default="PFS/raw/sps")
     parser.add_argument("--threads", type=int, default=8, help="bands carried forward at once")
@@ -222,7 +226,7 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
     logging.basicConfig(level=args.logLevel, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     log = logging.getLogger("persistenceState")
     butler = Butler(args.repo)
-    store = PersistenceStore(args.store)
+    store = PersistenceStore(args.store, stateStep=None if args.lossless else STATE_STEP)
     history = readHistory(args.history, args.spectrograph)
     timing = HeaderTiming(history, args.spectrograph, RawHeaders(butler, args.rawCollection))
     events = HistoryEvents(history, args.spectrograph, ButlerDoses(butler, args.spectrograph), timing)

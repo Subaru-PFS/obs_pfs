@@ -293,8 +293,9 @@ def _packageVersion() -> str:
 class PersistenceState:
     """Trapped charge per class per pixel of one detector, at one moment.
 
-    Stored losslessly (`~lsst.obs.pfs.persistence.io.saveState`), with what
-    is needed to tell how it was built.
+    Stored by `~lsst.obs.pfs.persistence.io.saveState` (the store quantises
+    the trapped charge at 0.1 e-), with what is needed to tell how it was
+    built.
 
     Attributes
     ----------

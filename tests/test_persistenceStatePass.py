@@ -3,7 +3,9 @@
 The pass is bookkeeping around `advance`: it writes the state at the start of
 each read-out ramp's read 0 for the nights asked for (the state ISR corrects
 that ramp from), and a checkpoint at the end of every night, from which a later
-pass resumes. Its states are those of one `advance` over the whole history.
+pass resumes. Its states are those of one `advance` over the whole history:
+exactly in a lossless store, within half the step in the store's default
+quantised one.
 """
 import os
 import shutil
@@ -19,6 +21,7 @@ from lsst.obs.pfs.persistence.dose import Dose
 from lsst.obs.pfs.persistence.engine import Exposure, Reset, advance
 from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
 from lsst.obs.pfs.persistence.historyFile import HistoryEvents, HistoryVisit
+from lsst.obs.pfs.persistence.io import STATE_STEP
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
 from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
 from lsst.obs.pfs.persistence.statePass import (ButlerDoses, RawHeaders, initialState, parseArgs,
@@ -93,7 +96,7 @@ def _end(events):
 class StatePassTestCase(lsst.utils.tests.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="statePass-")
-        self.store = PersistenceStore(self.root)
+        self.store = PersistenceStore(self.root, stateStep=None)
         self.model = _model()
         self.task = PersistenceTask()
         self.history = _history()
@@ -158,6 +161,27 @@ class StatePassTestCase(lsst.utils.tests.TestCase):
         final = self.runPass(history=self.history, state=resumed)
         np.testing.assert_allclose(final.trapped, whole.trapped, rtol=1e-5, atol=1e-3)
         self.assertEqual(final.visits[-len(later):], whole.visits[-len(later):])
+
+    def testTheDefaultStoreKeepsStatesWithinHalfAStep(self):
+        self.store = PersistenceStore(self.root)
+        self.runPass()
+        events = _events(self.history)
+        start = initialState(events, self.model, modelTag="m", doseTag="d", shape=SHAPE)
+        visit = [v for v in self.history if v.dayObs == NIGHTS[-1] and v.readOnN][1]
+        read0 = _Timing().readZero(visit)
+        before = [e for v, evs in events for e in evs if v.start < visit.start]
+        expected = advance(start, self.model, before, read0)
+        got = self.store.readState("m", "d", visit.dayObs, visit.visit, 1)
+        self.assertGreater(np.abs(expected.trapped).max(), 10*STATE_STEP)
+        np.testing.assert_allclose(got.trapped, expected.trapped, rtol=0.0, atol=0.5*STATE_STEP + 1e-3)
+
+    def testResumingFromAQuantisedCheckpointIsWithinHalfAStep(self):
+        self.store = PersistenceStore(self.root)
+        whole = self.runPass()
+        resumed = self.store.readCheckpoint("m", "d", NIGHTS[1], 1)
+        shutil.rmtree(os.path.join(self.root, "state", "m", "d", str(NIGHTS[-1])))
+        final = self.runPass(history=self.history, state=resumed)
+        np.testing.assert_allclose(final.trapped, whole.trapped, rtol=0.0, atol=0.5*STATE_STEP + 1e-3)
 
     def testStatesForChosenVisitsOnly(self):
         ramps = [v for v in self.history if v.dayObs == NIGHTS[-1] and v.readOnN]
@@ -279,12 +303,14 @@ class ParseArgsTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(args.statesFor, [])
         self.assertIsNone(args.visits)
         self.assertFalse(args.resume)
+        self.assertFalse(args.lossless)
         self.assertEqual(args.repo, "/work/datastore")
 
     def testStatesFor(self):
         args = parseArgs(["--history", "h", "--spectrograph", "1", "--model-tag", "m", "--dose-tag", "d",
                           "--states-for", "20261101", "20261102", "--threads", "4", "--resume",
-                          "--visits", "152800", "152801"])
+                          "--visits", "152800", "152801", "--lossless"])
+        self.assertTrue(args.lossless)
         self.assertEqual(args.statesFor, [20261101, 20261102])
         self.assertEqual(args.visits, [152800, 152801])
         self.assertEqual(args.threads, 4)

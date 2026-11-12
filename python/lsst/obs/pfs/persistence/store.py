@@ -11,7 +11,9 @@ mechanical::
       image/<modelTag>/<doseTag>/<day_obs>/image-<visit>-n<d>.fits       subtracted release
 
 ``modelTag`` names the model and parameter version, ``doseTag`` the
-reductions the doses came from. Every write is atomic and creates the
+reductions the doses came from. States and checkpoints are written quantised
+at the store's step (`~lsst.obs.pfs.persistence.io.STATE_STEP`, 0.1 e-, by
+default) and read back in either form. Every write is atomic and creates the
 directories it needs.
 """
 
@@ -25,7 +27,7 @@ import numpy as np
 from astropy.io import fits
 
 from .grids import nativeArray
-from .io import loadFits, loadState, saveFits, saveState, writeAtomic
+from .io import STATE_STEP, loadFits, loadState, saveFits, saveState, writeAtomic
 from .state import PersistenceState
 from .types import PersistenceModel
 
@@ -61,13 +63,17 @@ class PersistenceStore:
     ----------
     root : `str` or `pathlib.Path`
         The store's root directory.
+    stateStep : `float`, optional
+        The absolute step, e-, states and checkpoints are quantised at when
+        written; `None` writes them losslessly.
     """
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, stateStep: Optional[float] = STATE_STEP) -> None:
         self.root = Path(root)
+        self.stateStep = stateStep
 
     def __repr__(self) -> str:
-        return f"PersistenceStore({str(self.root)!r})"
+        return f"PersistenceStore({str(self.root)!r}, stateStep={self.stateStep!r})"
 
     # Paths
 
@@ -182,7 +188,7 @@ class PersistenceStore:
 
     def _writeState(self, path: Path, state: PersistenceState) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        saveState(path, state)
+        saveState(path, state, step=self.stateStep)
         return path
 
     def _readState(self, path: Path, spectrograph: int) -> PersistenceState:

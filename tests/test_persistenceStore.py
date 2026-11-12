@@ -1,10 +1,11 @@
 """The trap state and the file store the engine keeps its products in.
 
 A state is the trapped charge per class per pixel at a moment on the
-camera's clock, with the provenance of how it was built. It is stored
-losslessly: a state cannot afford the quantisation of ImageCube's writer.
-The store lays files out as a pure function of the model tag, dose tag,
-night, visit and detector, and writes them atomically.
+camera's clock, with the provenance of how it was built. The store writes it
+quantised at a fixed absolute step (0.1 e- by default, int32 RICE_1 with the
+step in the header); a state file may also be written losslessly, and both
+kinds read back. The store lays files out as a pure function of the model
+tag, dose tag, night, visit and detector, and writes them atomically.
 """
 import os
 import tempfile
@@ -13,10 +14,12 @@ import unittest
 
 import numpy as np
 
+from astropy.io import fits
+
 import lsst.utils.tests
 
 from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
-from lsst.obs.pfs.persistence.io import loadState, saveState
+from lsst.obs.pfs.persistence.io import STATE_STEP, loadState, saveState
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
 from lsst.obs.pfs.persistence.state import IntegratedVisit, PersistenceState
 from lsst.obs.pfs.persistence.store import PersistenceStore
@@ -24,6 +27,9 @@ from lsst.obs.pfs.persistence.types import PersistenceModel
 
 SHAPE = (48, 40)
 MJD = 61345.07610762123
+#: The largest error a quantised state may carry: half a step, plus float32 rounding of values
+#: up to the test states' 300 e-.
+HALF_STEP = 0.5*STATE_STEP + 1e-4
 
 
 def _state(spectrograph=1, mjd=MJD, modelTag="sumexp-v1", doseTag="drpActor+histfill-202611"):
@@ -39,6 +45,11 @@ def _state(spectrograph=1, mjd=MJD, modelTag="sumexp-v1", doseTag="drpActor+hist
         flags=flags,
         provenance={"hiddenFraction": 0.125, "unreliable": []},
     )
+
+
+def _unwritten():
+    """A temporary file path that a refused write leaves absent."""
+    return lsst.utils.tests.getTempFilePath(".fits", expectOutput=False)
 
 
 class PersistenceStateTestCase(lsst.utils.tests.TestCase):
@@ -114,6 +125,82 @@ class StateFileTestCase(lsst.utils.tests.TestCase):
             self.checkEqual(loadState(path), state)
 
 
+class QuantisedStateFileTestCase(lsst.utils.tests.TestCase):
+    """A state written at a fixed absolute step: int32 RICE_1, the step in the header."""
+
+    def roundTrip(self, state, step):
+        with lsst.utils.tests.getTempFilePath(".fits") as path:
+            saveState(path, state, step=step)
+            with fits.open(path) as hdul:
+                # A reader that knows only the float32 TRAPPED fails rather than taking the
+                # stored integers for electrons.
+                self.assertNotIn("TRAPPED", hdul)
+                self.assertEqual(hdul["TRAPPEDQ"].header["QSTEP"], step)
+                self.assertEqual(hdul["TRAPPEDQ"].data.dtype.kind, "i")
+                self.assertEqual(hdul["TRAPPEDQ"].data.dtype.itemsize, 4)
+            with fits.open(path, disable_image_compression=True) as hdul:
+                self.assertEqual(hdul["TRAPPEDQ"].header["ZCMPTYPE"], "RICE_1")
+            return loadState(path)
+
+    def testTheStoresStepIsATenthOfAnElectron(self):
+        self.assertEqual(STATE_STEP, 0.1)
+
+    def testValuesAreTheNearestMultipleOfTheStep(self):
+        state = _state()
+        got = self.roundTrip(state, STATE_STEP)
+        self.assertEqual(got.trapped.dtype, np.float32)
+        expected = np.asarray(np.round(np.asarray(state.trapped, dtype=float)/STATE_STEP)*STATE_STEP,
+                              dtype=np.float32)
+        np.testing.assert_allclose(got.trapped, expected, rtol=1e-6, atol=0.0)
+        error = np.abs(np.asarray(got.trapped, dtype=float) - state.trapped)
+        self.assertLessEqual(error.max(), HALF_STEP)
+
+    def testEverythingElseIsExact(self):
+        state = _state()
+        got = self.roundTrip(state, STATE_STEP)
+        np.testing.assert_array_equal(got.tau, state.tau)
+        self.assertEqual(got.mjd, state.mjd)
+        self.assertEqual((got.spectrograph, got.modelTag, got.doseTag, got.checkpoint),
+                         (state.spectrograph, state.modelTag, state.doseTag, state.checkpoint))
+        self.assertEqual(got.visits, state.visits)
+        np.testing.assert_array_equal(got.flags, state.flags)
+        self.assertEqual(got.provenance, state.provenance)
+        self.assertEqual(got.obsPfsVersion, state.obsPfsVersion)
+
+    def testNegativeChargeKeepsItsSign(self):
+        state = _state()
+        state.trapped[0, 0, :4] = [-0.26, -0.04, 0.04, 0.26]
+        got = self.roundTrip(state, STATE_STEP)
+        np.testing.assert_allclose(got.trapped[0, 0, :4], [-0.3, 0.0, 0.0, 0.3], rtol=1e-6, atol=1e-7)
+
+    def testRequantisingChangesNothing(self):
+        once = self.roundTrip(_state(), STATE_STEP)
+        twice = self.roundTrip(once, STATE_STEP)
+        np.testing.assert_array_equal(twice.trapped, once.trapped)
+
+    def testStepMustBePositiveAndFinite(self):
+        for step in (0.0, -0.1, np.inf, np.nan):
+            with self.subTest(step=step), _unwritten() as path:
+                with self.assertRaises(ValueError):
+                    saveState(path, _state(), step=step)
+
+    def testNonFiniteChargeRefused(self):
+        for value in (np.nan, np.inf):
+            state = _state()
+            state.trapped[2, 5, 7] = value
+            with self.subTest(value=value), _unwritten() as path:
+                with self.assertRaises(ValueError):
+                    saveState(path, state, step=STATE_STEP)
+                self.assertFalse(os.path.exists(path))
+
+    def testChargeBeyondTheIntegerRangeRefused(self):
+        state = _state()
+        state.trapped[0, 0, 0] = 3.0e8
+        with _unwritten() as path:
+            with self.assertRaises(ValueError):
+                saveState(path, state, step=STATE_STEP)
+
+
 class PersistenceStoreTestCase(lsst.utils.tests.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="persistenceStore-")
@@ -168,8 +255,31 @@ class PersistenceStoreTestCase(lsst.utils.tests.TestCase):
         path = self.store.writeState(state, 20261101, 152800)
         self.assertEqual(path, self.store.statePath(state.modelTag, state.doseTag, 20261101, 152800, 3))
         got = self.store.readState(state.modelTag, state.doseTag, 20261101, 152800, 3)
-        np.testing.assert_array_equal(got.trapped, state.trapped)
+        np.testing.assert_allclose(got.trapped, state.trapped, rtol=0.0, atol=HALF_STEP)
         self.assertEqual(got.mjd, state.mjd)
+
+    def testStatesAndCheckpointsAreWrittenAtTheStoresStep(self):
+        self.assertEqual(self.store.stateStep, STATE_STEP)
+        state = _state(spectrograph=3)
+        paths = [self.store.writeState(state, 20261101, 152800), self.store.writeCheckpoint(state, 20261101)]
+        for path in paths:
+            with self.subTest(path=path.name), fits.open(path) as hdul:
+                self.assertEqual(hdul["TRAPPEDQ"].header["QSTEP"], STATE_STEP)
+
+    def testALosslessStoreIsBitForBit(self):
+        store = PersistenceStore(self.root, stateStep=None)
+        state = _state(spectrograph=3)
+        store.writeState(state, 20261101, 152800)
+        store.writeCheckpoint(state, 20261101)
+        for got in (store.readState(state.modelTag, state.doseTag, 20261101, 152800, 3),
+                    store.readCheckpoint(state.modelTag, state.doseTag, 20261101, 3)):
+            np.testing.assert_array_equal(got.trapped, state.trapped)
+
+    def testEitherKindOfFileReads(self):
+        state = _state(spectrograph=3)
+        PersistenceStore(self.root, stateStep=None).writeState(state, 20261101, 152800)
+        got = self.store.readState(state.modelTag, state.doseTag, 20261101, 152800, 3)
+        np.testing.assert_array_equal(got.trapped, state.trapped)
 
     def testReadingAStateForTheWrongDetectorFails(self):
         state = _state(spectrograph=3)
