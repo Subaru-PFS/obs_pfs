@@ -385,7 +385,11 @@ class HeaderTiming:
         return record
 
     def illumination(self, visit: HistoryVisit) -> Tuple[float, float]:
-        """(MJD the light starts, seconds of light): the shared stamp plus the type's delay."""
+        """(MJD the light starts, seconds of light).
+
+        The light starts the type's delay after the shared stamp and lasts the
+        lamp time, or the exposure time of an exposure without one (the shutter).
+        """
         own, shared = self._stamps(visit)
         stamp = shared if shared is not None else own
         kind = self._kind(visit)
@@ -394,4 +398,4 @@ class HeaderTiming:
         if self._isOwn(visit, own, shared) and shared is None:
             stamp = own + self.stampAfterReadZero/SECONDS_PER_DAY
         start = max(stamp + self.lightDelays[kind]/SECONDS_PER_DAY, self.readZero(visit))
-        return start, visit.lampTime
+        return start, visit.lightSeconds

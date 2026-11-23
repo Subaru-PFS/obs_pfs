@@ -174,6 +174,16 @@ class HeaderTimingTestCase(lsst.utils.tests.TestCase):
                                    DELAYS[kind], places=4)
             self.assertEqual(duration, row.lampTime)
 
+    def testAShutteredExposureIsLitForItsExposureTime(self):
+        # A history gives science no lamp time: the shutter is open for the exposure time.
+        row = self.row(152800)
+        science = HistoryVisit(**{**row.__dict__, "lampTime": 0.0, "exptime": 900.0})
+        _, duration = self.timing(1).illumination(science)
+        self.assertEqual(duration, 900.0)
+        # A lamp's light lasts its lamp time, whatever the exposure time.
+        flat = HistoryVisit(**{**self.row(152801).__dict__, "exptime": 45.0})
+        self.assertEqual(self.timing(1).illumination(flat)[1], 30.0)
+
     def testIlluminationNeverPrecedesReadZero(self):
         timing = self.timing(2)
         row = self.row(152801)
