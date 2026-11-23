@@ -21,6 +21,7 @@ import lsst.utils.tests
 from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
 from lsst.obs.pfs.persistence.io import STATE_STEP, loadState, saveState
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
+from lsst.obs.pfs.persistence.onset import Onset
 from lsst.obs.pfs.persistence.state import IntegratedVisit, PersistenceState
 from lsst.obs.pfs.persistence.store import PersistenceStore
 from lsst.obs.pfs.persistence.types import PersistenceModel
@@ -327,6 +328,37 @@ class PersistenceStoreTestCase(lsst.utils.tests.TestCase):
     def testRelativePathsForProvenance(self):
         path = self.store.checkpointPath("m1", "d1", 20261101, 1)
         self.assertEqual(self.store.relative(path), "state/m1/d1/checkpoint-20261101-n1.fits")
+
+
+class OnsetTableTestCase(lsst.utils.tests.TestCase):
+    """A night's fitted onsets, by visit and the run its reduced image came from."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="persistenceStore-")
+        self.store = PersistenceStore(self.root)
+        self.onsets = {(152800, "u/run/a"): Onset(on=1.0625, off=10.5, plateau=18.6, rms=0.71, nReads=9),
+                       (152801, "u/run/a"): None,
+                       (152800, "u/run/b"): Onset(on=2.031, off=10.5, plateau=17.9, rms=0.66, nReads=9)}
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def testLayout(self):
+        self.assertEqual(self.store.relative(self.store.onsetsPath(20261101, 3)),
+                         "timing/20261101/onsets-n3.csv")
+
+    def testANightWithoutATableHasNoOnsets(self):
+        self.assertEqual(self.store.readOnsets(20261101, 3), {})
+
+    def testRoundTripKeepsVisitsWithoutAnOnset(self):
+        path = self.store.writeOnsets(self.onsets, 20261101, 3)
+        self.assertEqual(path, self.store.onsetsPath(20261101, 3))
+        self.assertEqual(self.store.readOnsets(20261101, 3), self.onsets)
+        self.assertEqual(self.store.readOnsets(20261101, 4), {})
+
+    def testWriteIsAtomic(self):
+        path = self.store.writeOnsets(self.onsets, 20261101, 3)
+        self.assertEqual(os.listdir(path.parent), [path.name])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

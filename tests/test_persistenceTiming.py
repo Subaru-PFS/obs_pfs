@@ -16,6 +16,7 @@ import lsst.utils.tests
 
 from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
 from lsst.obs.pfs.persistence.historyFile import HistoryVisit
+from lsst.obs.pfs.persistence.onset import Onset
 from lsst.obs.pfs.persistence.timing import FrameGrid, HeaderTiming
 
 T0 = 61345.0711234
@@ -48,6 +49,12 @@ class FrameGridTestCase(lsst.utils.tests.TestCase):
         grid = FrameGrid(T0, FRAME)
         self.assertAlmostEqual(grid.offset(T0 + (3*FRAME + 0.4)/SECONDS_PER_DAY), 0.4, places=5)
         self.assertAlmostEqual(grid.offset(T0 + (3*FRAME - 0.4)/SECONDS_PER_DAY), -0.4, places=5)
+
+    def testNearestPoint(self):
+        grid = FrameGrid(T0, FRAME)
+        for seconds, k in ((3.0, 0), (3.6, 1), (5*FRAME - 0.4, 5), (-0.4, 0)):
+            self.assertAlmostEqual((grid.nearest(T0 + seconds/SECONDS_PER_DAY) - T0)*SECONDS_PER_DAY,
+                                   k*FRAME, places=4)
 
     def testFitRecoversTheGridAndTheFrame(self):
         # Start from the header's frame, 5e-5 s short: over ~7000 frames that is 0.35 s.
@@ -196,6 +203,149 @@ class HeaderTimingTestCase(lsst.utils.tests.TestCase):
         rows = [r for r in self.night.rows if r.obsType != "dark"]
         with self.assertRaises(ValueError):
             HeaderTiming(rows, 1, self.night, stampAfterReadZero=FLOOR, lightDelays=DELAYS).readZero(rows[0])
+
+
+class _Onsets:
+    """The onset a fit of each camera's first reads would give: the light, in frames after read 0."""
+
+    def __init__(self, night, spectrograph, shift=0.0, rms=0.04, missing=()):
+        self.night = night
+        self.spectrograph = spectrograph
+        self.shift = shift
+        self.rms = rms
+        self.missing = missing
+        self.asked = []
+
+    def __call__(self, visit):
+        self.asked.append(visit.visit)
+        if visit.visit in self.missing:
+            return None
+        light = self.night.headers[(visit.visit, self.spectrograph)]["MJD-STR"] + 0.36/SECONDS_PER_DAY
+        truth = self.night.truth[(visit.visit, self.spectrograph)]
+        on = (light - truth)*SECONDS_PER_DAY/FRAMES[self.spectrograph] + self.shift
+        return Onset(on=on, off=12.0, plateau=20.0, rms=20.0*self.rms, nReads=9)
+
+
+class FluxReadZeroTestCase(lsst.utils.tests.TestCase):
+    """A measured science visit's read 0 is the grid point its first reads' light picks."""
+
+    #: A floor offset short enough that the header rule lands a frame late on every camera.
+    SHORT = 2.0
+
+    def setUp(self):
+        self.night = _Night()
+        self.science = next(r for r in self.night.rows if r.visit == 152800)
+
+    def timing(self, spectrograph, floor=FLOOR, **kwargs):
+        onsets = _Onsets(self.night, spectrograph, **kwargs)
+        return HeaderTiming(self.night.rows, spectrograph, self.night, stampAfterReadZero=floor,
+                            lightDelays=DELAYS, onsets=onsets), onsets
+
+    def error(self, timing, spectrograph, row=None):
+        row = self.science if row is None else row
+        return (timing.readZero(row) - self.night.truth[(row.visit, spectrograph)])*SECONDS_PER_DAY
+
+    def testTheHeaderRuleAloneCanBeAFrameLate(self):
+        for s in PHASES:
+            timing = HeaderTiming(self.night.rows, s, self.night, stampAfterReadZero=self.SHORT,
+                                  lightDelays=DELAYS)
+            self.assertAlmostEqual(self.error(timing, s), FRAMES[s], places=3)
+            self.assertEqual(timing.sources[152800]["source"], "header")
+
+    def testTheFluxPutsItRight(self):
+        for s in PHASES:
+            timing, _ = self.timing(s, floor=self.SHORT)
+            self.assertAlmostEqual(self.error(timing, s), 0.0, places=4)
+            source = timing.sources[152800]
+            self.assertEqual(source["source"], "flux")
+            self.assertEqual(source["framesFromHeader"], -1)
+            self.assertAlmostEqual(source["offGrid"], 0.36 - DELAYS["object"], places=3)
+            # Plain numbers: the record goes into a state's provenance as JSON.
+            self.assertEqual([type(source[key]) for key in ("on", "offGrid", "framesFromHeader")],
+                             [float, float, int])
+
+    def testTheFluxAgreesWhereTheHeaderRuleIsRight(self):
+        for s in PHASES:
+            timing, _ = self.timing(s)
+            self.assertAlmostEqual(self.error(timing, s), 0.0, places=4)
+            self.assertEqual(timing.sources[152800]["source"], "flux")
+            self.assertEqual(timing.sources[152800]["framesFromHeader"], 0)
+
+    def testOnlyMeasuredScienceVisitsAreFitted(self):
+        timing, onsets = self.timing(1)
+        for row in self.night.rows:
+            timing.readZero(row)
+            timing.readZero(row)
+        self.assertEqual(onsets.asked, [152800])
+        self.assertEqual(timing.sources[152801]["source"], "header")
+        self.assertEqual(timing.sources[152950]["source"], "header")
+        self.assertEqual(timing.sources[152763]["source"], "stamp")
+        unmeasured = _row(152800, "undosed", "object", self.science.start, lampTime=900.0)
+        timing, onsets = self.timing(1)
+        timing.readZero(unmeasured)
+        self.assertEqual(onsets.asked, [])
+
+    def testACamerasOwnStampNeedsNoFit(self):
+        own = self.night.truth[(152800, 3)]
+        self.night.add(152800, 3, "object", own)
+        timing, onsets = self.timing(3, floor=self.SHORT)
+        self.assertEqual(timing.readZero(self.science), own)
+        self.assertEqual(onsets.asked, [])
+        self.assertEqual(timing.sources[152800]["source"], "stamp")
+
+    def testAnOnsetOffTheGridKeepsTheHeaderRule(self):
+        # Light 2.4 s from where a grid point puts it is a poor fit, not a read 0.
+        timing, _ = self.timing(4, floor=self.SHORT, shift=2.4/FRAMES[4])
+        self.assertAlmostEqual(self.error(timing, 4), FRAMES[4], places=3)
+        source = timing.sources[152800]
+        self.assertEqual(source["source"], "header")
+        self.assertIn("off the grid", source["reason"])
+
+    def testANoisyFitKeepsTheHeaderRule(self):
+        timing, _ = self.timing(2, floor=self.SHORT, rms=0.5)
+        self.assertAlmostEqual(self.error(timing, 2), FRAMES[2], places=3)
+        self.assertIn("rms", timing.sources[152800]["reason"])
+
+    def testNoOnsetKeepsTheHeaderRule(self):
+        timing, _ = self.timing(2, floor=self.SHORT, missing=(152800,))
+        self.assertAlmostEqual(self.error(timing, 2), FRAMES[2], places=3)
+        self.assertIn("no onset", timing.sources[152800]["reason"])
+
+    def testAVisitTheFluxPlacesIsNotAmbiguous(self):
+        # At a floor offset of STAMP the last camera (1) sits on the boundary.
+        plain = HeaderTiming(self.night.rows, 1, self.night, stampAfterReadZero=STAMP, lightDelays=DELAYS)
+        plain.readZero(self.science)
+        self.assertEqual(plain.ambiguous, [152800])
+        timing, _ = self.timing(1, floor=STAMP)
+        self.assertAlmostEqual(self.error(timing, 1), 0.0, places=4)
+        self.assertEqual(timing.ambiguous, [])
+        timing, _ = self.timing(1, floor=STAMP, missing=(152800,))
+        timing.readZero(self.science)
+        self.assertEqual(timing.ambiguous, [152800])
+
+    def testIlluminationKeepsToTheStamp(self):
+        timing, _ = self.timing(1, floor=self.SHORT)
+        start, duration = timing.illumination(self.science)
+        self.assertAlmostEqual((start - self.night.headers[(152800, 1)]["MJD-STR"])*SECONDS_PER_DAY,
+                               DELAYS["object"], places=4)
+        self.assertEqual(duration, 900.0)
+
+    def testTheRecordCountsSourcesAndListsWhatMovedOrFellBack(self):
+        timing, _ = self.timing(1, floor=self.SHORT)
+        for row in self.night.rows:
+            timing.readZero(row)
+        record = timing.record()
+        self.assertEqual(record["counts"], {"stamp": 6, "header": 2, "flux": 1})
+        self.assertEqual(record["moved"], {"152800": -1})
+        self.assertEqual(record["notFitted"], {})
+        self.assertEqual(timing.record(152800)["visit"], timing.sources[152800])
+        self.assertNotIn("visit", record)
+
+        timing, _ = self.timing(1, floor=self.SHORT, missing=(152800,))
+        timing.readZero(self.science)
+        record = timing.record()
+        self.assertEqual(record["moved"], {})
+        self.assertEqual(list(record["notFitted"]), ["152800"])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

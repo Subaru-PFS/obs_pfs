@@ -9,16 +9,22 @@ mechanical::
       state/<modelTag>/<doseTag>/<day_obs>/state-<visit>-n<d>.fits       start of a visit's ramp
       state/<modelTag>/<doseTag>/checkpoint-<day_obs>-n<d>.fits          end of a night
       image/<modelTag>/<doseTag>/<day_obs>/image-<visit>-n<d>.fits       subtracted release
+      timing/<day_obs>/onsets-n<d>.csv                                   fitted light onsets
 
 ``modelTag`` names the model and parameter version, ``doseTag`` the
 reductions the doses came from. States and checkpoints are written quantised
 at the store's step (`~lsst.obs.pfs.persistence.io.STATE_STEP`, 0.1 e-, by
-default) and read back in either form. Every write is atomic and creates the
+default) and read back in either form. A night's onset table holds the light
+onset fitted to each measured science visit's first reads
+(`~lsst.obs.pfs.persistence.onset`), by visit and the run its reduced image
+came from; it depends on no model. Every write is atomic and creates the
 directories it needs.
 """
 
 from __future__ import annotations
 
+import csv
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -28,10 +34,13 @@ from astropy.io import fits
 
 from .grids import nativeArray
 from .io import STATE_STEP, loadFits, loadState, saveFits, saveState, writeAtomic
+from .onset import Onset
 from .state import PersistenceState
 from .types import PersistenceModel
 
 __all__ = ("PersistenceStore",)
+
+_ONSET_COLUMNS = ("visit", "collection", "nReads", "on", "off", "plateau", "rms")
 
 _CHECKPOINT = re.compile(r"^checkpoint-(\d{8})-n(\d)\.fits$")
 
@@ -97,6 +106,10 @@ class PersistenceStore:
         """Where the release subtracted from a visit lives."""
         return (self.root/"image"/_tag(modelTag)/_tag(doseTag)/_dayObs(dayObs)
                 / f"image-{int(visit)}-{_detector(spectrograph)}.fits")
+
+    def onsetsPath(self, dayObs: int, spectrograph: int) -> Path:
+        """Where a night's fitted light onsets live."""
+        return self.root/"timing"/_dayObs(dayObs)/f"onsets-{_detector(spectrograph)}.csv"
 
     def relative(self, path: str | Path) -> str:
         """``path`` relative to the root, as recorded in provenance."""
@@ -185,6 +198,41 @@ class PersistenceStore:
         path = self.imagePath(modelTag, doseTag, dayObs, visit, spectrograph)
         with fits.open(path, memmap=False) as hdul:
             return nativeArray(hdul["IMAGE"].data), dict(hdul[0].header)
+
+    # Light onsets
+
+    def writeOnsets(self, onsets: Mapping[Tuple[int, str], Optional[Onset]], dayObs: int,
+                    spectrograph: int) -> Path:
+        """Write a night's onsets, by (visit, run of its reduced image); returns the path.
+
+        A visit no onset could be fitted to (`None`) keeps its row, so it is
+        not fitted again.
+        """
+        path = self.onsetsPath(dayObs, spectrograph)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name("." + path.name)
+        with open(temporary, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(_ONSET_COLUMNS)
+            for (visit, collection), onset in sorted(onsets.items()):
+                values = ["", "", "", "", ""] if onset is None else [
+                    onset.nReads, repr(onset.on), repr(onset.off), repr(onset.plateau), repr(onset.rms)]
+                writer.writerow([int(visit), collection] + values)
+        os.replace(temporary, path)
+        return path
+
+    def readOnsets(self, dayObs: int, spectrograph: int) -> Dict[Tuple[int, str], Optional[Onset]]:
+        """A night's onsets, by (visit, run of its reduced image); empty without a table."""
+        path = self.onsetsPath(dayObs, spectrograph)
+        if not path.exists():
+            return {}
+        onsets: Dict[Tuple[int, str], Optional[Onset]] = {}
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                onsets[(int(row["visit"]), row["collection"])] = None if not row["on"] else Onset(
+                    on=float(row["on"]), off=float(row["off"]), plateau=float(row["plateau"]),
+                    rms=float(row["rms"]), nReads=int(row["nReads"]))
+        return onsets
 
     def _writeState(self, path: Path, state: PersistenceState) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)

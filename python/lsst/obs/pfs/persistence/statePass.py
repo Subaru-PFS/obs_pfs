@@ -8,9 +8,10 @@ corrects that ramp from). At the end of every night it writes a checkpoint, the
 state after the night's last visit, from which a later pass resumes. The states
 are those of one `advance` over the whole history, to float rounding.
 
-`ButlerDoses` and `RawHeaders` read doses and raw headers from a butler
-(read-only) for the command-line state pass, `main`
-(``bin.src/persistenceState.py``).
+`ButlerDoses`, `RawHeaders` and `ButlerOnsetFit` read doses, raw headers and
+first raw reads from a butler (read-only) for the command-line state pass,
+`main` (``bin.src/persistenceState.py``). `StoredOnsets` keeps each fitted
+light onset in the store, so a visit's reads are fitted once.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import logging
 import os
 import sys
 from collections import OrderedDict
-from typing import Collection, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -28,12 +29,14 @@ from .dose import MAX_FILL_GAP, Dose
 from .engine import Event, Exposure, Interrupt, Reset
 from .historyFile import HistoryEvents, HistoryVisit, readHistory
 from .io import STATE_STEP
+from .onset import DIRTY_PLANES, ONSET_READS, Onset, measureOnset
 from .state import SECONDS_PER_DAY, PersistenceState
 from .store import PersistenceStore
 from .task import PersistenceConfig, PersistenceTask
 from .timing import HeaderTiming
 
-__all__ = ("ButlerDoses", "RawHeaders", "initialState", "runStatePass", "parseArgs", "main")
+__all__ = ("ButlerDoses", "RawHeaders", "ButlerOnsetFit", "StoredOnsets", "initialState", "runStatePass",
+           "parseArgs", "main")
 
 #: Days by which an event may precede the state and still be at its time.
 _TOLERANCE = 1.0e-9
@@ -103,6 +106,86 @@ class RawHeaders:
         return self._headers[key]
 
 
+class ButlerOnsetFit:
+    """Fits the light onset of a measured visit from its first raw reads.
+
+    The lit pixels come from the visit's n ``postISRCCD`` in the run its
+    history names, clear of `~lsst.obs.pfs.persistence.onset.DIRTY_PLANES`.
+
+    Parameters
+    ----------
+    butler : `lsst.daf.butler.Butler`
+        Read from only.
+    spectrograph : `int`
+        The camera.
+    rawCollection : `str`
+        The raw collection.
+    nReads : `int`
+        Reads fitted, from read 0 (fewer if the ramp is shorter).
+    """
+
+    def __init__(self, butler, spectrograph: int, rawCollection: str = "PFS/raw/sps",
+                 nReads: int = ONSET_READS):
+        self.butler = butler
+        self.spectrograph = spectrograph
+        self.rawCollection = rawCollection
+        self.nReads = nReads
+
+    def __call__(self, visit: HistoryVisit) -> Optional[Onset]:
+        if visit.role != "measured" or visit.collection is None:
+            raise ValueError(f"visit {visit.visit} is {visit.role}: only measured visits have a reduced "
+                             "image to choose lit pixels from")
+        dataId = dict(instrument="PFS", visit=visit.visit, arm="n", spectrograph=self.spectrograph)
+        raw = self.butler.get("raw", dataId=dataId, collections=[self.rawCollection])
+        count = min(self.nReads, raw.getNumReads())
+        reads = np.array([raw.getNirRead(number).array for number in range(1, count + 1)],
+                         dtype=np.float32)
+        exposure = self.butler.get("postISRCCD", dataId=dataId, collections=[visit.collection])
+        mask = exposure.mask
+        dirty = mask.getPlaneBitMask([plane for plane in DIRTY_PLANES if plane in mask.getMaskPlaneDict()])
+        return measureOnset(reads, exposure.image.array, (mask.array & dirty) == 0)
+
+
+class StoredOnsets:
+    """Light onsets from the store's tables, fitted and added where a table has none.
+
+    Parameters
+    ----------
+    store : `PersistenceStore`
+        Holds each night's table.
+    spectrograph : `int`
+        The camera.
+    fit : callable
+        ``fit(visit)`` gives a measured `HistoryVisit`'s `Onset`, or `None`.
+
+    Attributes
+    ----------
+    fitted : `list` [`int`]
+        Visits fitted by this object, the rest having come from the store.
+    """
+
+    def __init__(self, store: PersistenceStore, spectrograph: int,
+                 fit: Callable[[HistoryVisit], Optional[Onset]]):
+        self.store = store
+        self.spectrograph = spectrograph
+        self.fit = fit
+        self.fitted: List[int] = []
+        self._tables: Dict[int, Dict[Tuple[int, str], Optional[Onset]]] = {}
+
+    def __call__(self, visit: HistoryVisit) -> Optional[Onset]:
+        if visit.dayObs not in self._tables:
+            self._tables[visit.dayObs] = self.store.readOnsets(visit.dayObs, self.spectrograph)
+        table = self._tables[visit.dayObs]
+        key = (visit.visit, visit.collection)
+        if key not in table:
+            onset = self.fit(visit)
+            self.fitted.append(visit.visit)
+            # Another pass may have added rows since this one read the table.
+            table.update({**self.store.readOnsets(visit.dayObs, self.spectrograph), **table, key: onset})
+            self.store.writeOnsets(table, visit.dayObs, self.spectrograph)
+        return table[key]
+
+
 def _end(events: List[Event]) -> float:
     return max(e.start + e.duration/SECONDS_PER_DAY if isinstance(e, Exposure) else e.time for e in events)
 
@@ -129,7 +212,8 @@ def initialState(history: HistoryEvents, model, modelTag: str, doseTag: str,
 
 def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, store: PersistenceStore,
                  writeStatesFor: Collection[int] = (), visits: Optional[Collection[int]] = None,
-                 log: Optional[logging.Logger] = None) -> PersistenceState:
+                 log: Optional[logging.Logger] = None,
+                 readZeroRecord: Optional[Callable[..., Mapping]] = None) -> PersistenceState:
     """Carry ``state`` through ``history``, writing states and checkpoints to ``store``.
 
     Parameters
@@ -151,12 +235,22 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
         Only these visits of those nights get a state (a state is 805 MB).
     log : `logging.Logger`, optional
         Progress, one line per visit.
+    readZeroRecord : callable, optional
+        ``readZeroRecord(visit)`` gives where read 0s came from so far, with
+        that visit's own source, and ``readZeroRecord()`` the same without
+        one (`~lsst.obs.pfs.persistence.timing.HeaderTiming.record`). Each
+        state and checkpoint carries it as its provenance's ``readZero``.
 
     Returns
     -------
     state : `PersistenceState`
         After the history's last visit.
     """
+    def checkpoint(state: PersistenceState, night: int) -> None:
+        if readZeroRecord is not None:
+            state.provenance["readZero"] = dict(readZeroRecord())
+        store.writeCheckpoint(state, night)
+
     night = None
     for visit, events in history:
         # A visit wholly before the state is one a checkpoint already holds; one that only
@@ -165,7 +259,7 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
                           and min(e.time for e in events) < state.mjd - _TOLERANCE):
             continue
         if night is not None and visit.dayObs != night:
-            store.writeCheckpoint(state, night)
+            checkpoint(state, night)
         night = visit.dayObs
         resets = [e for e in events if isinstance(e, Reset)]
         if resets and visit.dayObs in writeStatesFor and (visits is None or visit.visit in visits):
@@ -173,6 +267,8 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
             before = [e for e in events
                       if e.time < read0 or (isinstance(e, Interrupt) and e.time <= read0)]
             state = task.advance(state, model, before, read0)
+            if readZeroRecord is not None:
+                state.provenance["readZero"] = dict(readZeroRecord(visit.visit))
             path = store.writeState(state, visit.dayObs, visit.visit)
             if log is not None:
                 log.info("visit %d: state at read 0 written to %s", visit.visit, store.relative(path))
@@ -182,7 +278,7 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
         if log is not None:
             log.info("visit %d (%s, day_obs %d) integrated", visit.visit, visit.role, visit.dayObs)
     if night is not None:
-        store.writeCheckpoint(state, night)
+        checkpoint(state, night)
     return state
 
 
@@ -210,6 +306,12 @@ def parseArgs(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--lossless", action="store_true",
                         help=f"write states and checkpoints as float32 instead of at the store's "
                              f"{STATE_STEP} e- step")
+    parser.add_argument("--read-zero", dest="readZero", choices=("flux", "header"), default="flux",
+                        help="flux: a measured science visit's read 0 is the grid point the light in its "
+                             "first raw reads picks (fitted once, kept in the store's timing tables); "
+                             "header: every read 0 from the header rule")
+    parser.add_argument("--onset-reads", dest="onsetReads", type=int, default=ONSET_READS,
+                        help="raw reads an onset is fitted to")
     parser.add_argument("--repo", default="/work/datastore", help="butler repository (read only)")
     parser.add_argument("--raw-collection", dest="rawCollection", default="PFS/raw/sps")
     parser.add_argument("--threads", type=int, default=8, help="bands carried forward at once")
@@ -228,7 +330,11 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
     butler = Butler(args.repo)
     store = PersistenceStore(args.store, stateStep=None if args.lossless else STATE_STEP)
     history = readHistory(args.history, args.spectrograph)
-    timing = HeaderTiming(history, args.spectrograph, RawHeaders(butler, args.rawCollection))
+    onsets = None
+    if args.readZero == "flux":
+        onsets = StoredOnsets(store, args.spectrograph,
+                              ButlerOnsetFit(butler, args.spectrograph, args.rawCollection, args.onsetReads))
+    timing = HeaderTiming(history, args.spectrograph, RawHeaders(butler, args.rawCollection), onsets=onsets)
     events = HistoryEvents(history, args.spectrograph, ButlerDoses(butler, args.spectrograph), timing)
     model = store.readModel(args.modelTag, args.spectrograph)
 
@@ -261,7 +367,7 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
         command=" ".join([os.path.basename(sys.argv[0])] + list(argv if argv is not None else sys.argv[1:])))
 
     final = runStatePass(events, model, state, task, store, writeStatesFor=args.statesFor,
-                         visits=args.visits, log=log)
+                         visits=args.visits, log=log, readZeroRecord=timing.record)
     log.info("integrated %d visits; flags set on %d pixels", len(final.visits), int((final.flags != 0).sum()))
     if events.clipped:
         log.info("hidden exposures clipped at the next visit (visit, seconds): %s", events.clipped)
@@ -274,6 +380,14 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
                  np.median(fractions), worst[1], worst[0], len(fractions))
     if timing.borrowed:
         log.info("nights whose frame grid came from other nights' darks: %s", timing.borrowed)
+    record = timing.record()
+    log.info("read 0 by source: %s", record["counts"])
+    if onsets is not None:
+        log.info("onsets fitted in this pass: %d; the rest came from the store", len(onsets.fitted))
+    if record["moved"]:
+        log.info("read 0 moved from the header rule's by the flux (visit: frames): %s", record["moved"])
+    if record["notFitted"]:
+        log.warning("science visits left to the header rule: %s", record["notFitted"])
     if timing.ambiguous:
         log.warning("read 0 may be a frame off for visits %s", timing.ambiguous)
     return final

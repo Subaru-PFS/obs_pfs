@@ -24,8 +24,9 @@ from lsst.obs.pfs.persistence.historyFile import HistoryEvents, HistoryVisit
 from lsst.obs.pfs.persistence.io import STATE_STEP
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
 from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
-from lsst.obs.pfs.persistence.statePass import (ButlerDoses, RawHeaders, initialState, parseArgs,
-                                                runStatePass)
+from lsst.obs.pfs.persistence.onset import Onset
+from lsst.obs.pfs.persistence.statePass import (ButlerDoses, ButlerOnsetFit, RawHeaders, StoredOnsets,
+                                                initialState, parseArgs, runStatePass)
 from lsst.obs.pfs.persistence.store import PersistenceStore
 from lsst.obs.pfs.persistence.task import PersistenceTask
 from lsst.obs.pfs.persistence.types import PersistenceModel
@@ -204,6 +205,27 @@ class StatePassTestCase(lsst.utils.tests.TestCase):
         with self.assertRaises(ValueError):
             self.runPass(history=history)
 
+    def testEveryFileRecordsWhereReadZerosCameFrom(self):
+        asked = []
+
+        def record(visit=None):
+            asked.append(visit)
+            return {"counts": {"flux": len(asked)}} if visit is None else {"visit": {"source": "flux"}}
+
+        events = _events(self.history)
+        state = initialState(events, self.model, modelTag="m", doseTag="d", shape=SHAPE)
+        runStatePass(events, self.model, state, self.task, self.store, writeStatesFor=(NIGHTS[-1],),
+                     readZeroRecord=record)
+        ramps = [v for v in self.history if v.dayObs == NIGHTS[-1] and v.readOnN]
+        for visit in ramps:
+            state = self.store.readState("m", "d", NIGHTS[-1], visit.visit, 1)
+            self.assertEqual(state.provenance["readZero"], {"visit": {"source": "flux"}})
+        for night in NIGHTS:
+            checkpoint = self.store.readCheckpoint("m", "d", night, 1)
+            self.assertNotIn("visit", checkpoint.provenance["readZero"])
+        self.assertEqual([a for a in asked if a is not None], [v.visit for v in ramps])
+        self.assertEqual(asked.count(None), len(NIGHTS))
+
     def testOnlyRampsGetStates(self):
         self.runPass(nights=NIGHTS)
         hidden = [v for v in self.history if not v.readOnN]
@@ -293,6 +315,114 @@ class RawHeadersTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(butler.calls, 2)
 
 
+class StoredOnsetsTestCase(lsst.utils.tests.TestCase):
+    """Onsets are fitted once: the store's table of the night answers after that."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="statePass-")
+        self.store = PersistenceStore(self.root)
+        self.fitted = []
+        self.science = _visit(152800, NIGHTS[-1], "measured", MJD0)
+        self.faint = _visit(152801, NIGHTS[-1], "measured", MJD0 + 0.02)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def fit(self, visit):
+        self.fitted.append(visit.visit)
+        return None if visit.visit == 152801 else Onset(on=1.07, off=10.5, plateau=20.0, rms=0.8, nReads=9)
+
+    def testFitsOnceAndKeepsTheResultInTheStore(self):
+        onsets = StoredOnsets(self.store, 2, self.fit)
+        first = onsets(self.science)
+        self.assertEqual(first.on, 1.07)
+        self.assertIsNone(onsets(self.faint))
+        self.assertEqual(onsets(self.science), first)
+        self.assertIsNone(onsets(self.faint))
+        self.assertEqual(self.fitted, [152800, 152801])
+        self.assertEqual(onsets.fitted, [152800, 152801])
+
+        again = StoredOnsets(self.store, 2, self.fit)
+        self.assertEqual(again(self.science), first)
+        self.assertIsNone(again(self.faint))
+        self.assertEqual(self.fitted, [152800, 152801])
+        self.assertEqual(again.fitted, [])
+
+    def testAnotherRunsImageIsFittedAfresh(self):
+        StoredOnsets(self.store, 2, self.fit)(self.science)
+        other = _visit(152800, NIGHTS[-1], "measured", MJD0)
+        other = HistoryVisit(**{**other.__dict__, "collection": "another/run"})
+        StoredOnsets(self.store, 2, self.fit)(other)
+        self.assertEqual(self.fitted, [152800, 152800])
+        self.assertEqual(len(self.store.readOnsets(NIGHTS[-1], 2)), 2)
+
+    def testRowsAnotherPassWroteAreKept(self):
+        mine = StoredOnsets(self.store, 2, self.fit)
+        mine(self.science)
+        theirs = StoredOnsets(self.store, 2, self.fit)
+        theirs(self.faint)
+        mine(self.science)
+        self.assertEqual(set(self.store.readOnsets(NIGHTS[-1], 2)),
+                         {(152800, self.science.collection), (152801, self.faint.collection)})
+
+    def testCamerasAreKeptApart(self):
+        StoredOnsets(self.store, 2, self.fit)(self.science)
+        StoredOnsets(self.store, 3, self.fit)(self.science)
+        self.assertEqual(self.fitted, [152800, 152800])
+
+
+class _OnsetButler:
+    """A raw ramp lit from 1.3 frames after read 0, and its reduced image."""
+
+    HEIGHT, WIDTH, N_READ = 256, 960, 12
+
+    def __init__(self):
+        rng = np.random.RandomState(11)
+        lit = np.zeros((self.HEIGHT, self.WIDTH), dtype=bool)
+        lit[::10] = True
+        time = np.arange(self.N_READ)[:, None, None] + (np.arange(self.WIDTH)/self.WIDTH)[None, None, :]
+        self.reads = np.asarray(1000.0 + np.clip(time - 1.3, 0.0, None)*np.where(lit, 40.0, 0.0)[None]
+                                + rng.normal(0.0, 1.0, time.shape[:1] + lit.shape), dtype=np.float32)
+        self.exposure = afwImage.ExposureF(self.WIDTH, self.HEIGHT)
+        self.exposure.image.array[:] = np.where(lit, 36000.0, 0.0) + rng.normal(0.0, 5.0, lit.shape)
+        # A defect that would wreck the lit pixels' median, were it not masked.
+        self.reads[4:, ::10, ::2] += 9000.0
+        self.exposure.mask.array[::10, ::2] = self.exposure.mask.getPlaneBitMask("BAD")
+        self.calls = []
+
+    def getNumReads(self):
+        return self.N_READ
+
+    def getNirRead(self, readNum):
+        self.calls.append(("read", readNum))
+        return afwImage.ImageF(self.reads[readNum - 1])
+
+    def get(self, datasetType, dataId=None, collections=None):
+        self.calls.append((datasetType, dataId["visit"], dataId["spectrograph"], tuple(collections)))
+        return self if datasetType == "raw" else self.exposure
+
+
+class ButlerOnsetFitTestCase(lsst.utils.tests.TestCase):
+    def testFitsTheFirstReadsOfTheRawAgainstTheVisitsReducedImage(self):
+        butler = _OnsetButler()
+        visit = _visit(152800, NIGHTS[-1], "measured", MJD0)
+        onset = ButlerOnsetFit(butler, 3, rawCollection="raws", nReads=7)(visit)
+        self.assertAlmostEqual(onset.on, 1.3, delta=0.03)
+        self.assertEqual(onset.nReads, 7)
+        self.assertIn(("raw", 152800, 3, ("raws",)), butler.calls)
+        self.assertIn(("postISRCCD", 152800, 3, (visit.collection,)), butler.calls)
+        self.assertEqual([c[1] for c in butler.calls if c[0] == "read"], list(range(1, 8)))
+
+    def testAShortRampGivesWhatItHas(self):
+        butler = _OnsetButler()
+        onset = ButlerOnsetFit(butler, 3, nReads=40)(_visit(152800, NIGHTS[-1], "measured", MJD0))
+        self.assertEqual(onset.nReads, butler.N_READ)
+
+    def testOnlyMeasuredVisitsHaveReducedImages(self):
+        with self.assertRaises(ValueError):
+            ButlerOnsetFit(_OnsetButler(), 3)(_visit(152800, NIGHTS[-1], "dark", MJD0, obsType="dark"))
+
+
 class ParseArgsTestCase(lsst.utils.tests.TestCase):
     def testDefaults(self):
         args = parseArgs(["--history", "events-n2.csv", "--spectrograph", "2", "--model-tag", "m",
@@ -304,13 +434,17 @@ class ParseArgsTestCase(lsst.utils.tests.TestCase):
         self.assertIsNone(args.visits)
         self.assertFalse(args.resume)
         self.assertFalse(args.lossless)
+        self.assertEqual(args.readZero, "flux")
+        self.assertEqual(args.onsetReads, 9)
         self.assertEqual(args.repo, "/work/datastore")
 
     def testStatesFor(self):
         args = parseArgs(["--history", "h", "--spectrograph", "1", "--model-tag", "m", "--dose-tag", "d",
                           "--states-for", "20261101", "20261102", "--threads", "4", "--resume",
-                          "--visits", "152800", "152801", "--lossless"])
+                          "--visits", "152800", "152801", "--lossless", "--read-zero", "header",
+                          "--onset-reads", "6"])
         self.assertTrue(args.lossless)
+        self.assertEqual((args.readZero, args.onsetReads), ("header", 6))
         self.assertEqual(args.statesFor, [20261101, 20261102])
         self.assertEqual(args.visits, [152800, 152801])
         self.assertEqual(args.threads, 4)
