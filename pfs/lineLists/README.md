@@ -23,7 +23,7 @@ drp_stella's `bin.src`; run a script with `--help` for its options.
 
 For example, the intensities of `HgCd.txt` and `Ar_IIS.txt` are measured with
 
-    measureLineIntensities.py HgCd.txt HgCd.txt --collection u/rhl/shaka-arc --visit 148323 \
+    measureLineIntensities.py HgCd.txt HgCd.txt --collection u/rhl/pfi-arcs-master2 --visit 148323 \
         --previous Ar.txt
     measureLineIntensities.py Ar_IIS.txt Ar_IIS.txt --collection u/rhl/iis-arcs --visit 148141 \
         --engineering --integratedSN 30 --previous Ar.txt
@@ -66,11 +66,11 @@ units.
 
 | file | visit | reduced in | notes |
 |---|---|---|---|
-| `Ar.txt` | 148314 | `u/rhl/shaka-arc` | PIPE2D-1890 |
-| `Kr.txt` | 148320 | `u/rhl/shaka-arc` | PIPE2D-1890 |
-| `Ne.txt` | 148326 | `u/rhl/shaka-arc` | PIPE2D-1890 |
-| `Xe.txt` | 148317 | `u/rhl/shaka-arc` | PIPE2D-1890 |
-| `HgCd.txt` | 148323 | `u/rhl/shaka-arc` | PIPE2D-1958; last exposure of a 3-exposure sequence |
+| `Ar.txt` | 148314 | `u/rhl/pfi-arcs-master2` | PIPE2D-1890, PIPE2D-2004 |
+| `Kr.txt` | 148320 | `u/rhl/pfi-arcs-master2` | PIPE2D-1890, PIPE2D-2004 |
+| `Ne.txt` | 148326 | `u/rhl/pfi-arcs-master2` | PIPE2D-1890, PIPE2D-2004 |
+| `Xe.txt` | 148317 | `u/rhl/pfi-arcs-master2` | PIPE2D-1890, PIPE2D-2004 |
+| `HgCd.txt` | 148323 | `u/rhl/pfi-arcs-master2` | PIPE2D-1958, PIPE2D-2004; last exposure of a 3-exposure sequence |
 | `He_IIS.txt` | 148332 | `u/rhl/PIPE2D-1958-He` | PIPE2D-1958; engineering fibres |
 | `HgAr_IIS.txt` | 148142 | `u/rhl/iis-arcs` | PIPE2D-1958/1959; engineering fibres |
 | `Ar_IIS.txt`, `Kr_IIS.txt`, `Ne_IIS.txt` | 148141, 149798, 149797 | `u/rhl/iis-arcs` | PIPE2D-1959; engineering fibres |
@@ -106,14 +106,24 @@ How the intensities were measured:
   unchanged. HgCd's Ar scale is now the median ratio of its S/N > 30 Ar lines
   (×10^-3.55, previously 10^-3.52).
   `HgAr_IIS.txt` and `He_IIS.txt` weren't affected.
-- **Cosmic-ray damage in the PFI lists.** The PFI exposures are the third of
-  same-lamp triplets, reduced with the default cosmic-ray grouping. Where the
-  lamp was brighter than in the other two, the cores of bright lines were
-  masked as cosmic rays and interpolated over, with no pfsArm mask bit. Compared
-  with a per-exposure reduction (`-c cosmicray:grouping=separate`), Ar and Ne
-  are unchanged, but about 20 of the bright (S/N > 30) lines in each of
-  `Kr.txt`, `Xe.txt` and `HgCd.txt` differ by more than 2%, a few by ×2–3. The
-  IIS lists' exposures were each reduced on their own, so they are unaffected.
+- **Cosmic-ray damage in the PFI lists (fixed in PIPE2D-2004).** The PFI
+  exposures are the third of same-lamp triplets. The lists were first
+  measured from a reduction with the default cosmic-ray grouping, which masked
+  the cores of bright lines as cosmic rays where the lamp was brighter than in
+  the other two exposures (PIPE2D-2003); about 20 bright (S/N > 30) lines in
+  each of `Kr.txt`, `Xe.txt` and `HgCd.txt` were wrong by more than 2%, a few
+  by ×2–3. They are now measured from `u/rhl/pfi-arcs-master2`, reduced with
+  drp_stella master and `-c cosmicray:grouping=separate`. The IIS lists'
+  exposures were each reduced on their own, so they are unaffected.
+- **Saturation in the PFI lists (fixed in PIPE2D-2004).** The PFI arcs are
+  saturated in many fibres (Kr 148320 in all but 5 of 2394). Fibres with a
+  saturated pixel used to be dropped entirely, so `Kr.txt` was measured from 5
+  fibres (one HOME and four broken), and its scale was 15% high. Now only the
+  pixels within 10 pixels of a saturated pixel are ignored, and fibres whose
+  status says to ignore their flux (or BAD_PSF) are excluded. Lines saturated
+  in most fibres (Kr 760.364, 811.513, 830.039, 877.916, 893.114; Xe 882.183)
+  are measured from the remaining fibres and their wings, and are less
+  reliable; new exposures short enough not to saturate are needed.
 - **Lamp behaviour.** See "HgCd lamp warm-up" and "IIS He lamp" below.
 - **Future refit.** The intensities will be refit with the PFS LSF model once
   it includes the IIS/PFI fibre sizes and the halo around each line image.
