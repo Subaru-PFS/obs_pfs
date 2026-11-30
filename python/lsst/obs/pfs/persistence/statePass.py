@@ -8,10 +8,14 @@ corrects that ramp from). At the end of every night it writes a checkpoint, the
 state after the night's last visit, from which a later pass resumes. The states
 are those of one `advance` over the whole history, to float rounding.
 
-`ButlerDoses`, `RawHeaders` and `ButlerOnsetFit` read doses, raw headers and
-first raw reads from a butler (read-only) for the command-line state pass,
-`main` (``bin.src/persistenceState.py``). `StoredOnsets` keeps each fitted
-light onset in the store, so a visit's reads are fitted once.
+`ButlerDoses`, `RawHeaders`, `ButlerOnsetFit` and `ButlerSaturation` read doses,
+raw headers, first raw reads and the raw reads at saturated pixels from a
+butler (read-only) for the command-line state pass, `main`
+(``bin.src/persistenceState.py``). `StoredOnsets` and `StoredSaturation` keep
+each fitted light onset and each visit's saturated-pixel reads in the store,
+so a visit's raw is read once for each. Every state and checkpoint counts, by
+visit, the saturated pixels dosed with a lower bound among the visits it
+holds (its provenance's ``saturation``).
 """
 
 from __future__ import annotations
@@ -30,13 +34,14 @@ from .engine import Event, Exposure, Interrupt, Reset
 from .historyFile import HistoryEvents, HistoryVisit, readHistory
 from .io import STATE_STEP
 from .onset import DIRTY_PLANES, ONSET_READS, Onset, measureOnset
+from .saturation import SaturationReads, measureSaturation
 from .state import SECONDS_PER_DAY, PersistenceState
 from .store import PersistenceStore
 from .task import PersistenceConfig, PersistenceTask
 from .timing import HeaderTiming
 
-__all__ = ("ButlerDoses", "RawHeaders", "ButlerOnsetFit", "StoredOnsets", "initialState", "runStatePass",
-           "parseArgs", "main")
+__all__ = ("ButlerDoses", "RawHeaders", "ButlerOnsetFit", "StoredOnsets", "ButlerSaturation",
+           "StoredSaturation", "initialState", "runStatePass", "parseArgs", "main")
 
 #: Days by which an event may precede the state and still be at its time.
 _TOLERANCE = 1.0e-9
@@ -146,6 +151,94 @@ class ButlerOnsetFit:
         return measureOnset(reads, exposure.image.array, (mask.array & dirty) == 0)
 
 
+class ButlerSaturation:
+    """The raw reads at a measured visit's saturated pixels, through a butler.
+
+    A ladder of the visit's raw reads, each less read 0, linearised with the
+    camera's ``h4Linearity`` and scaled by the gain of the visit's reduced
+    image, at the pixels that image flags as saturated
+    (`~lsst.obs.pfs.persistence.saturation.measureSaturation`).
+
+    Parameters
+    ----------
+    butler : `lsst.daf.butler.Butler`
+        Used read-only.
+    spectrograph : `int`
+        The camera.
+    rawCollection : `str`
+        Where the raws are.
+    calibCollections : sequence of `str`
+        Where the linearity calib is.
+    applyFrame : callable, optional
+        ``applyFrame(linearity, frame)`` gives the linearised frame first;
+        `~lsst.obs.pfs.h4Linearity.applyFrame` by default.
+    """
+
+    def __init__(self, butler, spectrograph: int, rawCollection: str = "PFS/raw/sps",
+                 calibCollections: Sequence[str] = ("PFS/defaults",), applyFrame: Optional[Callable] = None):
+        if applyFrame is None:
+            from ..h4Linearity import applyFrame
+        self.butler = butler
+        self.spectrograph = spectrograph
+        self.rawCollection = rawCollection
+        self.calibCollections = tuple(calibCollections)
+        self.applyFrame = applyFrame
+
+    def __call__(self, visit: HistoryVisit, dose: Dose) -> Optional[SaturationReads]:
+        """The reads at ``dose``'s saturated pixels; `None` without a linearity calib."""
+        if visit.role != "measured" or visit.collection is None:
+            raise ValueError(f"visit {visit.visit} is {visit.role}: only measured visits have a reduced "
+                             "image whose saturated pixels to bound")
+        dataId = dict(instrument="PFS", visit=visit.visit, arm="n", spectrograph=self.spectrograph)
+        try:
+            linearity = self.butler.get("h4Linearity", dataId=dataId, collections=list(self.calibCollections))
+        except LookupError:
+            return None
+        raw = self.butler.get("raw", dataId=dataId, collections=[self.rawCollection])
+        detector = self.butler.get("postISRCCD.detector", dataId=dataId, collections=[visit.collection])
+        return measureSaturation(lambda read: raw.getNirRead(read + 1).array, dose.saturated,
+                                 linearity.fitMax, lambda frame: self.applyFrame(linearity, frame)[0],
+                                 detector[0].getGain(), raw.getNumReads())
+
+
+class StoredSaturation:
+    """Raw reads at saturated pixels from the store, measured and added where it has none.
+
+    Parameters
+    ----------
+    store : `PersistenceStore`
+        Holds each visit's file.
+    spectrograph : `int`
+        The camera.
+    measure : callable
+        ``measure(visit, dose)`` gives a measured `HistoryVisit`'s
+        `SaturationReads`, or `None`.
+
+    Attributes
+    ----------
+    measured : `list` [`int`]
+        Visits measured by this object, the rest having come from the store.
+    """
+
+    def __init__(self, store: PersistenceStore, spectrograph: int,
+                 measure: Callable[[HistoryVisit, Dose], Optional[SaturationReads]]):
+        self.store = store
+        self.spectrograph = spectrograph
+        self.measure = measure
+        self.measured: List[int] = []
+
+    def __call__(self, visit: HistoryVisit, dose: Dose) -> Optional[SaturationReads]:
+        stored = self.store.readSaturation(visit.dayObs, visit.visit, self.spectrograph)
+        if stored is not None and stored[1] == visit.collection:
+            return stored[0]
+        reads = self.measure(visit, dose)
+        self.measured.append(visit.visit)
+        if reads is not None:
+            # A visit that could not be measured is asked for again: its calib may yet arrive.
+            self.store.writeSaturation(reads, visit.collection, visit.dayObs, visit.visit, self.spectrograph)
+        return reads
+
+
 class StoredOnsets:
     """Light onsets from the store's tables, fitted and added where a table has none.
 
@@ -246,9 +339,22 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
     state : `PersistenceState`
         After the history's last visit.
     """
+    def countBounded(state: PersistenceState) -> None:
+        # Pixels dosed with a lower bound, for the visits this state holds.
+        bounded = getattr(history, "boundedPixels", None)
+        if getattr(history, "saturation", None) is None or bounded is None:
+            return
+        held = {integrated.visit for integrated in state.visits}
+        record = dict(state.provenance.get("saturation", {}))
+        record["boundedPixels"] = {**record.get("boundedPixels", {}),
+                                   **{str(visit): count for visit, count in sorted(bounded.items())
+                                      if visit in held}}
+        state.provenance["saturation"] = record
+
     def checkpoint(state: PersistenceState, night: int) -> None:
         if readZeroRecord is not None:
             state.provenance["readZero"] = dict(readZeroRecord())
+        countBounded(state)
         store.writeCheckpoint(state, night)
 
     night = None
@@ -269,6 +375,7 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
             state = task.advance(state, model, before, read0)
             if readZeroRecord is not None:
                 state.provenance["readZero"] = dict(readZeroRecord(visit.visit))
+            countBounded(state)
             path = store.writeState(state, visit.dayObs, visit.visit)
             if log is not None:
                 log.info("visit %d: state at read 0 written to %s", visit.visit, store.relative(path))
@@ -279,6 +386,7 @@ def runStatePass(history: HistoryEvents, model, state: PersistenceState, task, s
             log.info("visit %d (%s, day_obs %d) integrated", visit.visit, visit.role, visit.dayObs)
     if night is not None:
         checkpoint(state, night)
+    countBounded(state)
     return state
 
 
@@ -312,6 +420,12 @@ def parseArgs(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                              "header: every read 0 from the header rule")
     parser.add_argument("--onset-reads", dest="onsetReads", type=int, default=ONSET_READS,
                         help="raw reads an onset is fitted to")
+    parser.add_argument("--saturated", choices=("bound", "masked"), default="bound",
+                        help="bound: a saturated pixel of a measured dose is dosed with a lower bound from "
+                             "its raw reads (read once, kept in the store's saturation files); masked: "
+                             "it is not dosed")
+    parser.add_argument("--calib", default="PFS/defaults",
+                        help="collection holding the linearity calib the bounds are linearised with")
     parser.add_argument("--repo", default="/work/datastore", help="butler repository (read only)")
     parser.add_argument("--raw-collection", dest="rawCollection", default="PFS/raw/sps")
     parser.add_argument("--threads", type=int, default=8, help="bands carried forward at once")
@@ -335,7 +449,13 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
         onsets = StoredOnsets(store, args.spectrograph,
                               ButlerOnsetFit(butler, args.spectrograph, args.rawCollection, args.onsetReads))
     timing = HeaderTiming(history, args.spectrograph, RawHeaders(butler, args.rawCollection), onsets=onsets)
-    events = HistoryEvents(history, args.spectrograph, ButlerDoses(butler, args.spectrograph), timing)
+    saturation = None
+    if args.saturated == "bound":
+        saturation = StoredSaturation(store, args.spectrograph,
+                                      ButlerSaturation(butler, args.spectrograph, args.rawCollection,
+                                                       (args.calib,)))
+    events = HistoryEvents(history, args.spectrograph, ButlerDoses(butler, args.spectrograph), timing,
+                           saturation=saturation)
     model = store.readModel(args.modelTag, args.spectrograph)
 
     config = PersistenceConfig()
@@ -364,6 +484,7 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
                     margin=timing.margin),
         doseFill=dict(maxGap=MAX_FILL_GAP, maxOneOffFraction=events.maxOneOffFraction,
                       staticFrom="the latest measured CDS lamp dose"),
+        saturation=dict(mode=args.saturated, calib=args.calib if args.saturated == "bound" else None),
         command=" ".join([os.path.basename(sys.argv[0])] + list(argv if argv is not None else sys.argv[1:])))
 
     final = runStatePass(events, model, state, task, store, writeStatesFor=args.statesFor,
@@ -378,6 +499,12 @@ def main(argv: Optional[Sequence[str]] = None) -> PersistenceState:
         worst = events.filledFractions[int(np.argmax(fractions))]
         log.info("dose pixels filled: median %.5f, max %.5f (visit %d) of the frame, over %d doses",
                  np.median(fractions), worst[1], worst[0], len(fractions))
+    if saturation is not None:
+        log.info("saturated pixels dosed with a lower bound (visit: pixels): %s; visits read from raw in "
+                 "this pass: %d", events.boundedPixels, len(saturation.measured))
+        unbounded = [visit for visit, count in events.boundedPixels.items() if count == 0]
+        if unbounded:
+            log.warning("visits whose saturated pixels stay masked (no linearity calib): %s", unbounded)
     if timing.borrowed:
         log.info("nights whose frame grid came from other nights' darks: %s", timing.borrowed)
     record = timing.record()

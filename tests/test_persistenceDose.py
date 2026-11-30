@@ -192,6 +192,67 @@ class FillTestCase(lsst.utils.tests.TestCase):
         np.testing.assert_array_equal(half.mask, filled.mask)
 
 
+class BoundTestCase(lsst.utils.tests.TestCase):
+    """A saturated pixel's dose is a lower bound from its raw reads.
+
+    ISR interpolates over a SAT pixel, so the image there is not its charge.
+    Given the bound, the pixel is illuminated with it and marked as bounded;
+    without one it stays masked.
+    """
+
+    def setUp(self):
+        self.masks = [("SAT", (5, 6)), ("BAD", (5, 6)), ("SAT", (6, 6)), ("BAD", (6, 6)), ("BAD", (7, 6))]
+        self.dose = Dose.fromExposure(_exposure(masks=self.masks))
+
+    def testTheDoseKnowsItsSaturatedPixels(self):
+        expected = np.zeros(SHAPE, dtype=bool)
+        expected[5, 6] = expected[6, 6] = True
+        np.testing.assert_array_equal(self.dose.saturated, expected)
+        self.assertIsNone(self.dose.bounded)
+        np.testing.assert_array_equal(Dose.fromExposure(_exposure()).saturated, np.zeros(SHAPE, dtype=bool))
+
+    def testBoundedPixelsTakeTheBoundAndAreNoLongerMasked(self):
+        ys, xs = np.array([5, 6]), np.array([6, 6])
+        bounded = self.dose.withBound(ys, xs, np.array([9.0e4, 1.2e5]))
+        self.assertEqual(bounded.charge.dtype, np.float32)
+        self.assertEqual(bounded.charge[5, 6], np.float32(9.0e4))
+        self.assertEqual(bounded.charge[6, 6], np.float32(1.2e5))
+        expected = np.zeros(SHAPE, dtype=bool)
+        expected[5, 6] = expected[6, 6] = True
+        np.testing.assert_array_equal(bounded.bounded, expected)
+        np.testing.assert_array_equal(bounded.mask, self.dose.mask & ~expected)
+        other = ~expected
+        np.testing.assert_array_equal(bounded.charge[other], self.dose.charge[other])
+        # The dose it came from is unchanged.
+        self.assertTrue(self.dose.mask[5, 6])
+        self.assertIsNone(self.dose.bounded)
+
+    def testOnlySaturatedPixelsCanBeBounded(self):
+        with self.assertRaises(ValueError):
+            self.dose.withBound(np.array([7]), np.array([6]), np.array([9.0e4]))
+
+    def testAPixelWithoutABoundStaysMasked(self):
+        bounded = self.dose.withBound(np.array([5]), np.array([6]), np.array([9.0e4]))
+        self.assertFalse(bounded.mask[5, 6])
+        self.assertTrue(bounded.mask[6, 6])
+        self.assertFalse(bounded.bounded[6, 6])
+
+    def testABadPixelBesideBoundedOnesIsFilledFromThem(self):
+        bounded = self.dose.withBound(np.array([5, 6]), np.array([6, 6]), np.array([9.0e4, 1.2e5]))
+        filled = bounded.withFill(np.zeros(SHAPE, dtype=bool))
+        self.assertTrue(filled.filled[7, 6])
+        self.assertAlmostEqual(float(filled.charge[7, 6]),
+                               0.5*(1.2e5 + float(self.dose.charge[8, 6])), delta=1.0)
+        self.assertFalse(filled.filled[5, 6])
+        np.testing.assert_array_equal(filled.bounded, bounded.bounded)
+
+    def testScalingKeepsTheBoundedPixels(self):
+        bounded = self.dose.withBound(np.array([5]), np.array([6]), np.array([9.0e4]))
+        scaled = bounded.scaled(0.5)
+        np.testing.assert_array_equal(scaled.bounded, bounded.bounded)
+        self.assertEqual(scaled.charge[5, 6], np.float32(4.5e4))
+
+
 class IdleEfficiencyTestCase(lsst.utils.tests.TestCase):
     def testHiddenDosePolicy(self):
         self.assertEqual(IDLE_EFFICIENCY, {1: 0.87, 2: 0.65, 3: 0.53, 4: 0.73})

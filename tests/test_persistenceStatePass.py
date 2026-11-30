@@ -25,8 +25,10 @@ from lsst.obs.pfs.persistence.io import STATE_STEP
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
 from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
 from lsst.obs.pfs.persistence.onset import Onset
-from lsst.obs.pfs.persistence.statePass import (ButlerDoses, ButlerOnsetFit, RawHeaders, StoredOnsets,
-                                                initialState, parseArgs, runStatePass)
+from lsst.obs.pfs.persistence.saturation import SaturationReads, readLadder
+from lsst.obs.pfs.persistence.statePass import (ButlerDoses, ButlerOnsetFit, ButlerSaturation, RawHeaders,
+                                                StoredOnsets, StoredSaturation, initialState, parseArgs,
+                                                runStatePass)
 from lsst.obs.pfs.persistence.store import PersistenceStore
 from lsst.obs.pfs.persistence.task import PersistenceTask
 from lsst.obs.pfs.persistence.types import PersistenceModel
@@ -226,6 +228,38 @@ class StatePassTestCase(lsst.utils.tests.TestCase):
         self.assertEqual([a for a in asked if a is not None], [v.visit for v in ramps])
         self.assertEqual(asked.count(None), len(NIGHTS))
 
+    def testEveryFileCountsTheBoundedPixelsOfTheVisitsItHolds(self):
+        def dose(visit):
+            plain = _dose(visit)
+            saturated = np.zeros(SHAPE, dtype=bool)
+            saturated[2, 3] = saturated[2, 4] = True
+            return Dose(visit=plain.visit, charge=plain.charge, mask=saturated.copy(), reads=plain.reads,
+                        estimator=plain.estimator, frame=plain.frame, saturated=saturated)
+
+        def saturation(visit, dose):
+            ys, xs = np.nonzero(dose.saturated)
+            ladder = np.array(readLadder(130))
+            return SaturationReads(y=ys, x=xs, reads=ladder,
+                                   charge=np.zeros((len(ladder), len(ys)), dtype=np.float32),
+                                   unsaturated=np.ones((len(ladder), len(ys)), dtype=bool),
+                                   top=np.full(len(ys), 8.0e4, dtype=np.float32), nRead=130, width=SHAPE[1])
+
+        events = HistoryEvents(self.history, spectrograph=1, doses=dose, timing=_Timing(),
+                               saturation=saturation)
+        state = initialState(events, self.model, modelTag="m", doseTag="d", shape=SHAPE)
+        final = runStatePass(events, self.model, state, self.task, self.store, writeStatesFor=(NIGHTS[-1],))
+        lit = [v.visit for v in self.history if v.role in ("measured", "templated")]
+        self.assertEqual(final.provenance["saturation"]["boundedPixels"], {str(v): 2 for v in lit})
+        self.assertEqual(final.flags[2, 3], 16)
+        first = [v for v in self.history if v.dayObs == NIGHTS[-1] and v.readOnN][0]
+        atFirst = self.store.readState("m", "d", NIGHTS[-1], first.visit, 1)
+        self.assertEqual(atFirst.provenance["saturation"]["boundedPixels"],
+                         {str(v): 2 for v in lit if v < first.visit})
+
+    def testWithoutBoundsNothingIsCounted(self):
+        final = self.runPass()
+        self.assertNotIn("saturation", final.provenance)
+
     def testOnlyRampsGetStates(self):
         self.runPass(nights=NIGHTS)
         hidden = [v for v in self.history if not v.readOnN]
@@ -423,6 +457,139 @@ class ButlerOnsetFitTestCase(lsst.utils.tests.TestCase):
             ButlerOnsetFit(_OnsetButler(), 3)(_visit(152800, NIGHTS[-1], "dark", MJD0, obsType="dark"))
 
 
+def _saturationReads(nPixel=3, seed=0):
+    rng = np.random.RandomState(seed)
+    ladder = np.array(readLadder(86))
+    return SaturationReads(y=np.arange(nPixel), x=np.arange(nPixel) + 5, reads=ladder,
+                           charge=np.asarray(rng.uniform(0, 9e4, (len(ladder), nPixel)), dtype=np.float32),
+                           unsaturated=np.ones((len(ladder), nPixel), dtype=bool),
+                           top=np.full(nPixel, 8.0e4, dtype=np.float32), nRead=86, width=64)
+
+
+class StoredSaturationTestCase(lsst.utils.tests.TestCase):
+    """A visit's saturated pixels are read from its raw once, and kept in the store."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="statePass-")
+        self.store = PersistenceStore(self.root)
+        self.visit = _visit(152800, NIGHTS[-1], "measured", MJD0)
+        self.calls = []
+        self.result = _saturationReads()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def measure(self, visit, dose):
+        self.calls.append((visit.visit, visit.collection))
+        return self.result
+
+    def testMeasuresOnceAndKeepsTheResultInTheStore(self):
+        stored = StoredSaturation(self.store, 1, self.measure)
+        first = stored(self.visit, None)
+        np.testing.assert_array_equal(first.charge, self.result.charge)
+        self.assertEqual(stored.measured, [152800])
+        again = StoredSaturation(self.store, 1, self.measure)
+        np.testing.assert_array_equal(again(self.visit, None).charge, self.result.charge)
+        self.assertEqual(again.measured, [])
+        self.assertEqual(self.calls, [(152800, "run/a")])
+
+    def testAnotherRunsImageIsMeasuredAfresh(self):
+        StoredSaturation(self.store, 1, self.measure)(self.visit, None)
+        other = HistoryVisit(**{**self.visit.__dict__, "collection": "run/b"})
+        self.result = _saturationReads(nPixel=5, seed=1)
+        got = StoredSaturation(self.store, 1, self.measure)(other, None)
+        self.assertEqual(len(got), 5)
+        self.assertEqual(self.calls, [(152800, "run/a"), (152800, "run/b")])
+        kept, collection = self.store.readSaturation(NIGHTS[-1], 152800, 1)
+        self.assertEqual((len(kept), collection), (5, "run/b"))
+
+    def testAVisitThatCouldNotBeMeasuredIsNotKept(self):
+        self.result = None
+        stored = StoredSaturation(self.store, 1, self.measure)
+        self.assertIsNone(stored(self.visit, None))
+        self.assertIsNone(self.store.readSaturation(NIGHTS[-1], 152800, 1))
+        self.assertIsNone(stored(self.visit, None))
+        self.assertEqual(len(self.calls), 2)
+
+    def testCamerasAreKeptApart(self):
+        StoredSaturation(self.store, 1, self.measure)(self.visit, None)
+        StoredSaturation(self.store, 2, self.measure)(self.visit, None)
+        self.assertEqual(len(self.calls), 2)
+
+
+class _Amplifier:
+    def getGain(self):
+        return 3.2
+
+
+class _SaturationButler:
+    """A raw ramp rising 300 ADU a read at two pixels, and the calibs to linearise it."""
+
+    HEIGHT, WIDTH, N_READ = 6, 16, 10
+
+    def __init__(self, linearity=True):
+        self.slope = np.full((self.HEIGHT, self.WIDTH), 2.0)
+        self.slope[1, 3] = self.slope[4, 9] = 300.0
+        self.fitMax = np.full((self.HEIGHT, self.WIDTH), 2000.0, dtype=np.float32)
+        self.linearity = linearity
+        self.calls = []
+
+    def dose(self):
+        saturated = self.slope > 100.0
+        return Dose(visit=152800, charge=np.zeros(saturated.shape, dtype=np.float32), mask=saturated.copy(),
+                    reads=(0, 9), estimator="cds", frame=7.00762, saturated=saturated)
+
+    def getNumReads(self):
+        return self.N_READ
+
+    def getNirRead(self, readNum):
+        self.calls.append(("read", readNum))
+        return afwImage.ImageF(np.asarray(9000.0 + self.slope*(readNum - 1), dtype=np.float32))
+
+    def applyFrame(self, linearity, frame):
+        assert linearity is self
+        return 1.5*np.asarray(frame), np.zeros(frame.shape, dtype=bool)
+
+    def get(self, datasetType, dataId=None, collections=None):
+        self.calls.append((datasetType, dataId["visit"], dataId["spectrograph"], tuple(collections)))
+        if datasetType == "h4Linearity" and not self.linearity:
+            raise LookupError("no h4Linearity for this visit")
+        return [_Amplifier()] if datasetType == "postISRCCD.detector" else self
+
+
+class ButlerSaturationTestCase(lsst.utils.tests.TestCase):
+    def setUp(self):
+        self.visit = _visit(152800, NIGHTS[-1], "measured", MJD0)
+
+    def measure(self, butler):
+        return ButlerSaturation(butler, 3, rawCollection="raws", calibCollections=("calibs",),
+                                applyFrame=butler.applyFrame)(self.visit, butler.dose())
+
+    def testLinearisesALadderOfRawReadsAtTheSaturatedPixels(self):
+        butler = _SaturationButler()
+        reads = self.measure(butler)
+        self.assertEqual((reads.y.tolist(), reads.x.tolist()), ([1, 4], [3, 9]))
+        self.assertEqual(reads.reads.tolist(), [1, 2, 4, 8, 9])
+        self.assertFloatsAlmostEqual(reads.charge[:, 0], 3.2*1.5*300.0*np.array([1, 2, 4, 8, 9]), rtol=1e-6)
+        # 300 ADU a read against a top of 2000 ADU: above it from read 8.
+        self.assertEqual(reads.unsaturated[:, 1].tolist(), [True, True, True, False, False])
+        self.assertFloatsAlmostEqual(reads.top, np.full(2, 3.2*1.5*2000.0), rtol=1e-6)
+        self.assertEqual((reads.nRead, reads.width), (10, 16))
+        self.assertIn(("raw", 152800, 3, ("raws",)), butler.calls)
+        self.assertIn(("h4Linearity", 152800, 3, ("calibs",)), butler.calls)
+        self.assertIn(("postISRCCD.detector", 152800, 3, (self.visit.collection,)), butler.calls)
+        self.assertEqual([c[1] for c in butler.calls if c[0] == "read"], [1, 2, 3, 5, 9, 10])
+
+    def testWithoutALinearityCalibThereIsNoBound(self):
+        self.assertIsNone(self.measure(_SaturationButler(linearity=False)))
+
+    def testOnlyMeasuredVisitsHaveRawReadsToBound(self):
+        butler = _SaturationButler()
+        dark = _visit(152800, NIGHTS[-1], "dark", MJD0, obsType="dark")
+        with self.assertRaises(ValueError):
+            ButlerSaturation(butler, 3)(dark, butler.dose())
+
+
 class ParseArgsTestCase(lsst.utils.tests.TestCase):
     def testDefaults(self):
         args = parseArgs(["--history", "events-n2.csv", "--spectrograph", "2", "--model-tag", "m",
@@ -437,12 +604,15 @@ class ParseArgsTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(args.readZero, "flux")
         self.assertEqual(args.onsetReads, 9)
         self.assertEqual(args.repo, "/work/datastore")
+        self.assertEqual(args.saturated, "bound")
+        self.assertEqual(args.calib, "PFS/defaults")
 
     def testStatesFor(self):
         args = parseArgs(["--history", "h", "--spectrograph", "1", "--model-tag", "m", "--dose-tag", "d",
                           "--states-for", "20261101", "20261102", "--threads", "4", "--resume",
                           "--visits", "152800", "152801", "--lossless", "--read-zero", "header",
-                          "--onset-reads", "6"])
+                          "--onset-reads", "6", "--saturated", "masked", "--calib", "u/cpl/calib"])
+        self.assertEqual((args.saturated, args.calib), ("masked", "u/cpl/calib"))
         self.assertTrue(args.lossless)
         self.assertEqual((args.readZero, args.onsetReads), ("header", 6))
         self.assertEqual(args.statesFor, [20261101, 20261102])

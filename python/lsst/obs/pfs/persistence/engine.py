@@ -41,7 +41,8 @@ from .grids import expandParameters
 from .models import ModelFormBase
 from .state import DOSE_SOURCES, SECONDS_PER_DAY, IntegratedVisit, PersistenceState
 
-__all__ = ("FLAG_DOSE_MASKED", "FLAG_UNMODELLED", "FLAG_DOSE_INVALID", "FLAG_DOSE_FILLED", "ESTIMATORS",
+__all__ = ("FLAG_DOSE_MASKED", "FLAG_UNMODELLED", "FLAG_DOSE_INVALID", "FLAG_DOSE_FILLED", "FLAG_DOSE_BOUND",
+           "ESTIMATORS",
            "RampReads", "Exposure", "Idle", "Reset", "Interrupt", "Event", "utrWeights",
            "rampImage", "predict", "rampImageKernel", "advance", "DEFAULT_BAND_ROWS")
 
@@ -57,6 +58,9 @@ FLAG_DOSE_INVALID = 4
 #: State flag: a dose pixel was BAD in that ramp only and its charge was filled
 #: from its neighbours along the trace; it was illuminated with that estimate.
 FLAG_DOSE_FILLED = 8
+#: State flag: a dose pixel saturated, and its charge was a lower bound from the reads
+#: before it did; it was illuminated with that bound.
+FLAG_DOSE_BOUND = 16
 
 #: How ISR forms an image from a ramp's reads.
 ESTIMATORS = ("utr", "cds")
@@ -231,6 +235,9 @@ class Exposure:
     filled : `np.ndarray`, optional
         ``(H, W)`` bool, True where the charge is an estimate filled from the
         pixel's neighbours: illuminated, flagged `FLAG_DOSE_FILLED`.
+    bounded : `np.ndarray`, optional
+        ``(H, W)`` bool, True where the pixel saturated and the charge is a
+        lower bound: illuminated, flagged `FLAG_DOSE_BOUND`.
     """
 
     visit: int
@@ -242,6 +249,7 @@ class Exposure:
     ramp: Optional[RampReads] = None
     mask: Optional[np.ndarray] = None
     filled: Optional[np.ndarray] = None
+    bounded: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         if self.source not in DOSE_SOURCES:
@@ -425,7 +433,7 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int, thre
         return
     if event.charge.shape != shape:
         raise ValueError(f"visit {event.visit}: dose is {event.charge.shape}, the state {shape}")
-    for name in ("mask", "filled"):
+    for name in ("mask", "filled", "bounded"):
         plane = getattr(event, name)
         if plane is not None and plane.shape != shape:
             raise ValueError(f"visit {event.visit}: {name} is {plane.shape}, the state {shape}")
@@ -462,6 +470,8 @@ def _expose(state: PersistenceState, model, event: Exposure, bandRows: int, thre
         flags[unmodelled] |= FLAG_UNMODELLED
         if event.filled is not None:
             flags[np.asarray(event.filled[rows], dtype=bool)] |= FLAG_DOSE_FILLED
+        if event.bounded is not None:
+            flags[np.asarray(event.bounded[rows], dtype=bool)] |= FLAG_DOSE_BOUND
 
     _forBands(shape[0], bandRows, threads, work)
     state.mjd = end

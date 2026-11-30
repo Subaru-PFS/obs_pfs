@@ -23,6 +23,7 @@ from lsst.obs.pfs.persistence.io import STATE_STEP, loadState, saveState
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
 from lsst.obs.pfs.persistence.onset import Onset
 from lsst.obs.pfs.persistence.state import IntegratedVisit, PersistenceState
+from lsst.obs.pfs.persistence.saturation import SaturationReads
 from lsst.obs.pfs.persistence.store import PersistenceStore
 from lsst.obs.pfs.persistence.types import PersistenceModel
 
@@ -328,6 +329,60 @@ class PersistenceStoreTestCase(lsst.utils.tests.TestCase):
     def testRelativePathsForProvenance(self):
         path = self.store.checkpointPath("m1", "d1", 20261101, 1)
         self.assertEqual(self.store.relative(path), "state/m1/d1/checkpoint-20261101-n1.fits")
+
+
+class SaturationReadsTestCase(lsst.utils.tests.TestCase):
+    """A visit's raw reads at its saturated pixels, with the run whose image flagged them."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="persistenceStore-")
+        self.store = PersistenceStore(self.root)
+        rng = np.random.RandomState(4)
+        nPixel, ladder = 7, np.array([1, 2, 4, 8, 16, 32, 64, 85])
+        self.reads = SaturationReads(
+            y=rng.randint(0, 4096, nPixel), x=rng.randint(0, 4096, nPixel), reads=ladder,
+            charge=np.asarray(rng.uniform(0.0, 9.0e4, (len(ladder), nPixel)), dtype=np.float32),
+            unsaturated=rng.uniform(size=(len(ladder), nPixel)) > 0.5,
+            top=np.asarray(rng.uniform(7.0e4, 9.0e4, nPixel), dtype=np.float32), nRead=86, width=4096)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def assertSameReads(self, got, expected):
+        for name in ("y", "x", "reads", "charge", "unsaturated", "top"):
+            np.testing.assert_array_equal(getattr(got, name), getattr(expected, name), err_msg=name)
+        self.assertEqual(got.charge.dtype, np.float32)
+        self.assertEqual(got.unsaturated.dtype, bool)
+        self.assertEqual((got.nRead, got.width), (expected.nRead, expected.width))
+
+    def testLayout(self):
+        self.assertEqual(self.store.relative(self.store.saturationPath(20250701, 128975, 1)),
+                         "saturation/20250701/reads-128975-n1.fits")
+
+    def testAVisitWithoutAFileHasNone(self):
+        self.assertIsNone(self.store.readSaturation(20250701, 128975, 1))
+
+    def testRoundTripWithTheRun(self):
+        run = "u/cloomis/persistence/eval/uncorrected/e2e-20250701/20261117T092510Z"
+        path = self.store.writeSaturation(self.reads, run, 20250701, 128975, 1)
+        self.assertEqual(path, self.store.saturationPath(20250701, 128975, 1))
+        got, collection = self.store.readSaturation(20250701, 128975, 1)
+        self.assertEqual(collection, run)
+        self.assertSameReads(got, self.reads)
+        self.assertIsNone(self.store.readSaturation(20250701, 128975, 2))
+
+    def testNoPixels(self):
+        empty = SaturationReads(y=np.zeros(0, dtype=int), x=np.zeros(0, dtype=int), reads=self.reads.reads,
+                                charge=np.zeros((8, 0), dtype=np.float32),
+                                unsaturated=np.zeros((8, 0), dtype=bool), top=np.zeros(0, dtype=np.float32),
+                                nRead=86, width=4096)
+        self.store.writeSaturation(empty, "run/a", 20250701, 128975, 1)
+        got, _ = self.store.readSaturation(20250701, 128975, 1)
+        self.assertSameReads(got, empty)
+
+    def testWriteIsAtomic(self):
+        path = self.store.writeSaturation(self.reads, "run/a", 20250701, 128975, 1)
+        self.assertEqual(os.listdir(path.parent), [path.name])
 
 
 class OnsetTableTestCase(lsst.utils.tests.TestCase):

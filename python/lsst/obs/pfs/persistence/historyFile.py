@@ -34,12 +34,16 @@ pixels) run on UTR ramps only, so a lamp dose carries the static set and
 nothing else. A visit before the history's first lamp dose takes that one's.
 A dose with more than ``maxOneOffFraction`` of its frame BAD beyond the static
 set is refused, unless the exclusions table accepts it (`exclusions.maskAccepted`).
+
+A saturated pixel of a measured dose takes a lower bound from its raw reads
+(`~lsst.obs.pfs.persistence.saturation`), over the visit's own read 0 and
+light, before the fill; a templated dose takes its template's bounds, scaled.
 """
 
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
@@ -47,6 +51,7 @@ import numpy as np
 from . import exclusions
 from .dose import IDLE_EFFICIENCY, MAX_ONE_OFF_FRACTION, Dose
 from .engine import Event, Exposure, Interrupt, Reset
+from .saturation import SaturationReads, lowerBound
 from .state import SECONDS_PER_DAY
 
 __all__ = ("HISTORY_ROLES", "HistoryVisit", "VisitTiming", "readHistory", "HistoryEvents")
@@ -197,6 +202,10 @@ class HistoryEvents:
     maxOneOffFraction : `float`
         The largest fraction of a frame BAD beyond the static set a dose may
         carry.
+    saturation : callable, optional
+        ``saturation(visit, dose)`` gives the raw reads at a measured visit's
+        saturated pixels (`SaturationReads`), or `None` if they cannot be
+        had. Without it saturated pixels stay masked.
 
     Attributes
     ----------
@@ -207,16 +216,22 @@ class HistoryEvents:
         the frame).
     filledFractions : `list` [(`int`, `float`)]
         Each dose's fraction of the frame filled: (visit, fraction).
+    boundedPixels : `dict` [`int`, `int`]
+        The saturated pixels dosed with a lower bound, by visit, for the
+        visits whose dose had any.
     """
 
     def __init__(self, history: Sequence[HistoryVisit], spectrograph: int,
                  doses: Callable[[HistoryVisit], Dose], timing: VisitTiming,
-                 maxOneOffFraction: float = MAX_ONE_OFF_FRACTION):
+                 maxOneOffFraction: float = MAX_ONE_OFF_FRACTION,
+                 saturation: Optional[Callable[[HistoryVisit, Dose], Optional[SaturationReads]]] = None):
         self.history = list(history)
         self.spectrograph = spectrograph
         self.doses = doses
         self.timing = timing
         self.maxOneOffFraction = maxOneOffFraction
+        self.saturation = saturation
+        self.boundedPixels: Dict[int, int] = {}
         self.clipped: List[Tuple[int, float]] = []
         self.staticFrom: List[Tuple[int, float]] = []
         self.filledFractions: List[Tuple[int, float]] = []
@@ -274,15 +289,30 @@ class HistoryEvents:
             end = event.start + event.duration/SECONDS_PER_DAY
             if end > limit:
                 kept = max((limit - event.start)*SECONDS_PER_DAY, 0.0)
-                events[i] = Exposure(event.visit, event.start, kept, event.charge, event.source,
-                                     event.efficiency, mask=event.mask)
+                events[i] = replace(event, duration=kept)
                 self.clipped.append((visit.visit, event.duration - kept))
 
     def _measured(self, visit: HistoryVisit, read0: float) -> Exposure:
-        dose = self._filled(visit, self._dose(visit), measured=True)
         start, duration = self.timing.illumination(visit)
+        dose = self._filled(visit, self._bounded(visit, visit, read0, start, duration), measured=True)
         return Exposure(visit.visit, start, duration, dose.charge, "measured", 1.0,
-                        ramp=dose.ramp(read0), mask=dose.mask, filled=dose.filled)
+                        ramp=dose.ramp(read0), mask=dose.mask, filled=dose.filled, bounded=dose.bounded)
+
+    def _bounded(self, visit: HistoryVisit, source: HistoryVisit, read0: float, start: float,
+                 duration: float) -> Dose:
+        """The dose of ``source``, a measured visit, for ``visit``'s events.
+
+        Its saturated pixels take their lower bound over ``source``'s ramp
+        (read 0 at ``read0``) and light (``duration`` s from ``start``).
+        """
+        dose = self._dose(source)
+        if self.saturation is None or dose.saturated is None or not dose.saturated.any():
+            return dose
+        reads = self.saturation(source, dose)
+        self.boundedPixels[visit.visit] = 0 if reads is None else len(reads)
+        if reads is None or len(reads) == 0:
+            return dose
+        return dose.withBound(reads.y, reads.x, lowerBound(reads, read0, dose.frame, start, duration))
 
     def _dose(self, visit: HistoryVisit) -> Dose:
         dose = self.doses(visit)
@@ -335,9 +365,14 @@ class HistoryEvents:
         if abs(ratio*efficiency - visit.scale) > _SCALE_TOLERANCE:
             raise ValueError(f"visit {visit.visit}: scale {visit.scale} is not the lamp-time ratio "
                              f"{ratio:.6f} times the idle efficiency {efficiency}")
-        dose = self._filled(visit, self._dose(template), measured=False).scaled(ratio)
+        if self.saturation is None:
+            dose = self._dose(template)
+        else:
+            start, duration = self.timing.illumination(template)
+            dose = self._bounded(visit, template, self.timing.readZero(template), start, duration)
+        dose = self._filled(visit, dose, measured=False).scaled(ratio)
         return Exposure(visit.visit, visit.start, visit.lampTime, dose.charge, "templated", efficiency,
-                        mask=dose.mask, filled=dose.filled)
+                        mask=dose.mask, filled=dose.filled, bounded=dose.bounded)
 
     def summary(self) -> Dict[str, object]:
         """Visits and seconds of light by role, their fractions, and the undosed visits.

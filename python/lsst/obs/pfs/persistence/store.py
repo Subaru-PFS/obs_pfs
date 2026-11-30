@@ -10,6 +10,7 @@ mechanical::
       state/<modelTag>/<doseTag>/checkpoint-<day_obs>-n<d>.fits          end of a night
       image/<modelTag>/<doseTag>/<day_obs>/image-<visit>-n<d>.fits       subtracted release
       timing/<day_obs>/onsets-n<d>.csv                                   fitted light onsets
+      saturation/<day_obs>/reads-<visit>-n<d>.fits                       raw reads at saturated pixels
 
 ``modelTag`` names the model and parameter version, ``doseTag`` the
 reductions the doses came from. States and checkpoints are written quantised
@@ -17,8 +18,10 @@ at the store's step (`~lsst.obs.pfs.persistence.io.STATE_STEP`, 0.1 e-, by
 default) and read back in either form. A night's onset table holds the light
 onset fitted to each measured science visit's first reads
 (`~lsst.obs.pfs.persistence.onset`), by visit and the run its reduced image
-came from; it depends on no model. Every write is atomic and creates the
-directories it needs.
+came from; it depends on no model. Nor does a visit's saturation file: the
+raw reads at the pixels its reduced image flags as saturated
+(`~lsst.obs.pfs.persistence.saturation`), with the run of that image. Every
+write is atomic and creates the directories it needs.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from astropy.io import fits
 from .grids import nativeArray
 from .io import STATE_STEP, loadFits, loadState, saveFits, saveState, writeAtomic
 from .onset import Onset
+from .saturation import SaturationReads
 from .state import PersistenceState
 from .types import PersistenceModel
 
@@ -106,6 +110,11 @@ class PersistenceStore:
         """Where the release subtracted from a visit lives."""
         return (self.root/"image"/_tag(modelTag)/_tag(doseTag)/_dayObs(dayObs)
                 / f"image-{int(visit)}-{_detector(spectrograph)}.fits")
+
+    def saturationPath(self, dayObs: int, visit: int, spectrograph: int) -> Path:
+        """Where a visit's raw reads at its saturated pixels live."""
+        return (self.root/"saturation"/_dayObs(dayObs)
+                / f"reads-{int(visit)}-{_detector(spectrograph)}.fits")
 
     def onsetsPath(self, dayObs: int, spectrograph: int) -> Path:
         """Where a night's fitted light onsets live."""
@@ -198,6 +207,58 @@ class PersistenceStore:
         path = self.imagePath(modelTag, doseTag, dayObs, visit, spectrograph)
         with fits.open(path, memmap=False) as hdul:
             return nativeArray(hdul["IMAGE"].data), dict(hdul[0].header)
+
+    # Saturated pixels
+
+    def writeSaturation(self, reads: SaturationReads, collection: str, dayObs: int, visit: int,
+                        spectrograph: int) -> Path:
+        """Write a visit's raw reads at its saturated pixels; returns the path.
+
+        ``collection`` is the run of the reduced image that flagged the pixels.
+        """
+        path = self.saturationPath(dayObs, visit, spectrograph)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        nLadder = len(reads.reads)
+        primary = fits.PrimaryHDU()
+        primary.header["VISIT"] = (int(visit), "visit")
+        primary.header["SPECTRO"] = (int(spectrograph), "spectrograph of the n camera")
+        # The run of the image that flagged the pixels; a long name leaves no room for a comment.
+        primary.header["COLLECT"] = collection
+        primary.header["NREAD"] = (int(reads.nRead), "reads in the ramp")
+        primary.header["WIDTH"] = (int(reads.width), "image width, pixels")
+        ladder = fits.ImageHDU(np.asarray(reads.reads, dtype=np.int32), name="READS")
+        pixels = fits.BinTableHDU.from_columns([
+            fits.Column(name="y", format="J", array=np.asarray(reads.y, dtype=np.int32)),
+            fits.Column(name="x", format="J", array=np.asarray(reads.x, dtype=np.int32)),
+            fits.Column(name="top", format="E", unit="electron",
+                        array=np.asarray(reads.top, dtype=np.float32)),
+            fits.Column(name="charge", format=f"{nLadder}E", unit="electron",
+                        array=np.asarray(reads.charge, dtype=np.float32).T),
+            fits.Column(name="unsaturated", format=f"{nLadder}L",
+                        array=np.asarray(reads.unsaturated, dtype=bool).T),
+        ], name="PIXELS")
+        writeAtomic(fits.HDUList([primary, ladder, pixels]), path)
+        return path
+
+    def readSaturation(self, dayObs: int, visit: int,
+                       spectrograph: int) -> Optional[Tuple[SaturationReads, str]]:
+        """A visit's raw reads at its saturated pixels and their run; `None` without a file."""
+        path = self.saturationPath(dayObs, visit, spectrograph)
+        if not path.exists():
+            return None
+        with fits.open(path, memmap=False) as hdul:
+            header = hdul[0].header
+            ladder = np.asarray(hdul["READS"].data, dtype=int)
+            table = hdul["PIXELS"].data
+            nPixel = len(table)
+            reads = SaturationReads(
+                y=np.asarray(table["y"], dtype=int), x=np.asarray(table["x"], dtype=int), reads=ladder,
+                charge=np.asarray(table["charge"], dtype=np.float32).reshape(nPixel, len(ladder)).T.copy(),
+                unsaturated=np.asarray(table["unsaturated"],
+                                       dtype=bool).reshape(nPixel, len(ladder)).T.copy(),
+                top=np.asarray(table["top"], dtype=np.float32), nRead=int(header["NREAD"]),
+                width=int(header["WIDTH"]))
+            return reads, str(header["COLLECT"])
 
     # Light onsets
 

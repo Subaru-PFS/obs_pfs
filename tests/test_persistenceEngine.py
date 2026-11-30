@@ -16,8 +16,8 @@ import numpy as np
 import lsst.utils.tests
 
 from lsst.obs.pfs.persistence.engine import (
-    FLAG_DOSE_FILLED, FLAG_DOSE_INVALID, FLAG_DOSE_MASKED, FLAG_UNMODELLED, Exposure, Idle, Interrupt,
-    RampReads, Reset, advance, predict, rampImage, rampImageKernel, utrWeights)
+    FLAG_DOSE_BOUND, FLAG_DOSE_FILLED, FLAG_DOSE_INVALID, FLAG_DOSE_MASKED, FLAG_UNMODELLED, Exposure, Idle,
+    Interrupt, RampReads, Reset, advance, predict, rampImage, rampImageKernel, utrWeights)
 from lsst.obs.pfs.persistence.fit import trappedFromStimulus
 from lsst.obs.pfs.persistence.grids import BlockGrid, LabelGrid, Parameter
 from lsst.obs.pfs.persistence.history import Stimulus, integrateHistory
@@ -200,6 +200,24 @@ class AdvanceTestCase(lsst.utils.tests.TestCase):
         np.testing.assert_array_equal(got.trapped, plain.trapped)
         np.testing.assert_array_equal(got.flags, np.where(filled, FLAG_DOSE_FILLED, 0))
         self.assertNotIn(FLAG_DOSE_FILLED, (FLAG_DOSE_MASKED, FLAG_UNMODELLED, FLAG_DOSE_INVALID))
+
+    def testBoundedPixelsAreIlluminatedAndFlagged(self):
+        # A saturated pixel dosed with a lower bound is illuminated with it, and the state
+        # records that its charge rests on a bound.
+        bounded = np.zeros(SHAPE, dtype=bool)
+        bounded[3, 4] = bounded[10, 0] = True
+        exposure = Exposure(visit=1, start=START, duration=30.0, charge=_charge(), source="measured")
+        plain = advance(_state(), _model(), [exposure], until=START + 100.0/DAY)
+        got = advance(_state(), _model(), [replace(exposure, bounded=bounded)], until=START + 100.0/DAY)
+        np.testing.assert_array_equal(got.trapped, plain.trapped)
+        np.testing.assert_array_equal(got.flags, np.where(bounded, FLAG_DOSE_BOUND, 0))
+        self.assertEqual(FLAG_DOSE_BOUND, 16)
+
+    def testABoundedPlaneMustMatchTheState(self):
+        exposure = Exposure(visit=1, start=START, duration=30.0, charge=_charge(), source="measured",
+                            bounded=np.zeros((3, 3), dtype=bool))
+        with self.assertRaises(ValueError):
+            advance(_state(), _model(), [exposure], until=START + 100.0/DAY)
 
     def testFilledMaskMustMatchTheState(self):
         with self.assertRaises(ValueError):

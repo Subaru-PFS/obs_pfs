@@ -12,8 +12,13 @@ A pixel BAD in one ramp only (a flag raised by the readout, an ASIC glitch
 or telegraph noise, or a cosmic ray, whose value ISR replaces) still saw the
 light its neighbours saw: `Dose.withFill` gives it the charge interpolated
 along the trace (image y) from the nearest usable pixels above and below. The
-camera's static BAD set (defects), and pixels with no usable value (SAT,
-NO_DATA), stay masked.
+camera's static BAD set (defects) and pixels with no data (NO_DATA) stay
+masked.
+
+A saturated pixel (SAT) was lit harder than any other, and ISR interpolates
+over it, so the image there is not its charge. `Dose.withBound` gives it a
+lower bound measured from its raw reads
+(`~lsst.obs.pfs.persistence.saturation`); without one it stays masked.
 
 A hidden exposure (exposed on other arms, never read on n) captures at the
 camera's idle efficiency, `IDLE_EFFICIENCY`, relative to a read-out one.
@@ -29,15 +34,18 @@ import numpy as np
 from ..raw import trueFrameTime
 from .engine import RampReads
 
-__all__ = ("DOSE_MASK_PLANES", "UNFILLABLE_PLANES", "MAX_FILL_GAP", "MAX_ONE_OFF_FRACTION",
+__all__ = ("DOSE_MASK_PLANES", "UNFILLABLE_PLANES", "SATURATED_PLANE", "MAX_FILL_GAP", "MAX_ONE_OFF_FRACTION",
            "IDLE_EFFICIENCY", "Dose")
 
 #: ``postISRCCD`` mask planes where a pixel's own value is not its dose.
 #: ``RATE_UNSTABLE`` is not one: it marks ramps tilted by release, which is
 #: signal.
 DOSE_MASK_PLANES = ("BAD", "SAT", "CR", "NO_DATA")
-#: Planes whose pixels are never filled: no estimate of their light is safe.
+#: Planes whose pixels are never filled from their neighbours: a saturated
+#: pixel saw far more than they did, and one with no data has none to trust.
 UNFILLABLE_PLANES = ("SAT", "NO_DATA")
+#: The plane of pixels that left the linearity range: dosed with a lower bound.
+SATURATED_PLANE = "SAT"
 #: The longest run of masked pixels along the trace that is filled.
 MAX_FILL_GAP = 4
 #: The largest fraction of a frame BAD beyond the static set that a dose may
@@ -80,6 +88,12 @@ class Dose:
         not `UNFILLABLE_PLANES`); `None` if not known.
     filled : `np.ndarray`, optional
         ``(H, W)`` bool, True where the charge was filled (`withFill`).
+    saturated : `np.ndarray`, optional
+        ``(H, W)`` bool, True where the pixel saturated (`SATURATED_PLANE`);
+        `None` if not known.
+    bounded : `np.ndarray`, optional
+        ``(H, W)`` bool, True where the charge is a saturated pixel's lower
+        bound (`withBound`).
     """
 
     visit: int
@@ -90,6 +104,8 @@ class Dose:
     frame: float
     fillable: Optional[np.ndarray] = None
     filled: Optional[np.ndarray] = None
+    saturated: Optional[np.ndarray] = None
+    bounded: Optional[np.ndarray] = None
 
     @classmethod
     def fromExposure(cls, exposure, maskPlanes: Sequence[str] = DOSE_MASK_PLANES) -> "Dose":
@@ -113,7 +129,7 @@ class Dose:
         fillable = unusable & ~_planes(mask, UNFILLABLE_PLANES)
         return cls(visit=int(visit), charge=np.asarray(exposure.image.array, dtype=np.float32),
                    mask=unusable, reads=reads, estimator="utr" if utr else "cds", frame=frame,
-                   fillable=fillable)
+                   fillable=fillable, saturated=_planes(mask, (SATURATED_PLANE,)))
 
     @property
     def shape(self) -> Tuple[int, int]:
@@ -127,6 +143,26 @@ class Dose:
     def scaled(self, factor: float) -> "Dose":
         """This dose times ``factor`` (e.g. a template for a hidden exposure)."""
         return replace(self, charge=np.asarray(factor*self.charge, dtype=np.float32))
+
+    def withBound(self, ys: np.ndarray, xs: np.ndarray, charge: np.ndarray) -> "Dose":
+        """This dose with saturated pixels given their lower-bound charge.
+
+        The pixels ``(ys, xs)`` take ``charge``, e-, are no longer masked, and
+        are ``bounded``. A saturated pixel not among them stays masked.
+
+        Raises
+        ------
+        ValueError
+            If a pixel is not saturated in this dose.
+        """
+        ys, xs = np.asarray(ys, dtype=int), np.asarray(xs, dtype=int)
+        if self.saturated is None or not np.all(self.saturated[ys, xs]):
+            raise ValueError(f"visit {self.visit}: a lower bound is for saturated pixels only")
+        bounded = np.zeros(self.shape, dtype=bool) if self.bounded is None else self.bounded.copy()
+        bounded[ys, xs] = True
+        values = self.charge.copy()
+        values[ys, xs] = np.asarray(charge, dtype=np.float32)
+        return replace(self, charge=values, mask=self.mask & ~bounded, bounded=bounded)
 
     def oneOffFraction(self, static: np.ndarray) -> float:
         """The fraction of the frame fillable here but not in ``static``, the camera's static set."""

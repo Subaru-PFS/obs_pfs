@@ -18,6 +18,7 @@ import lsst.utils.tests
 from lsst.obs.pfs.persistence.dose import IDLE_EFFICIENCY, MAX_ONE_OFF_FRACTION, Dose
 from lsst.obs.pfs.persistence.engine import Exposure, Interrupt, Reset
 from lsst.obs.pfs.persistence.historyFile import HISTORY_ROLES, HistoryEvents, readHistory
+from lsst.obs.pfs.persistence.saturation import SaturationReads, lowerBound
 from lsst.obs.pfs.persistence.state import SECONDS_PER_DAY
 
 SHAPE = (6, 8)
@@ -419,6 +420,151 @@ class FillTestCase(_Case):
 
     def testDefaultGuard(self):
         self.assertEqual(MAX_ONE_OFF_FRACTION, 0.02)
+
+
+SATURATED = ((3, 4), (4, 4))
+
+
+def _saturatedDose(visit, fillable=None, saturated=SATURATED, estimator="cds"):
+    """A dose whose `SATURATED` pixels are masked, as ISR leaves them."""
+    rng = np.random.RandomState(visit.visit % 1000)
+    flagged = np.zeros(SHAPE, dtype=bool)
+    for pixel in saturated:
+        flagged[pixel] = True
+    mask = flagged.copy()
+    if fillable is not None:
+        mask |= fillable
+    return Dose(visit=visit.visit, charge=np.asarray(rng.uniform(0, 1e4, SHAPE), dtype=np.float32),
+                mask=mask, reads=(0, 6) if estimator == "cds" else tuple(range(2, 127)),
+                estimator=estimator, frame=7.00762, fillable=fillable, saturated=flagged)
+
+
+class _Saturation:
+    """Raw reads of the saturated pixels: 100 and 200 e-/s, within range until read 32."""
+
+    def __init__(self, known=True):
+        self.known = known
+        self.calls = []
+
+    def __call__(self, visit, dose):
+        self.calls.append(visit.visit)
+        if not self.known:
+            return None
+        ys, xs = np.nonzero(dose.saturated)
+        reads = np.array([1, 2, 4, 8, 16, 32, 64, 129])
+        rate = 100.0*(1 + np.arange(len(ys)))
+        charge = np.asarray(np.clip(reads[:, None]*7.00762 - 10.0, 0.0, None)*rate[None, :], dtype=np.float32)
+        unsaturated = np.repeat((reads <= 32)[:, None], len(ys), axis=1)
+        return SaturationReads(y=ys, x=xs, reads=reads, charge=charge, unsaturated=unsaturated,
+                               top=np.full(len(ys), 8.0e4, dtype=np.float32), nRead=130, width=SHAPE[1])
+
+
+class SaturationTestCase(_Case):
+    """A saturated pixel of a measured dose is dosed with its lower bound.
+
+    The bound comes from the pixel's raw reads and the visit's own read 0 and
+    light window; a pixel no bound could be measured for stays masked.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.history = self.read()
+        self.timing = _Timing()
+        self.saturation = _Saturation()
+
+    def events(self, doses=_saturatedDose, saturation="default", **kwargs):
+        saturation = self.saturation if saturation == "default" else saturation
+        return HistoryEvents(self.history, spectrograph=1, doses=doses, timing=self.timing,
+                             saturation=saturation, **kwargs)
+
+    def expected(self, visit):
+        dose = _saturatedDose(visit)
+        start, duration = self.timing.illumination(visit)
+        return lowerBound(_Saturation()(visit, dose), self.timing.readZero(visit), dose.frame, start,
+                          duration)
+
+    def testSaturatedPixelsGetTheirBound(self):
+        events = self.events()
+        visit = self.history[11]
+        _, exposure = events.events(visit)
+        bound = self.expected(visit)
+        self.assertGreater(bound.min(), 8.0e4)
+        for pixel, value in zip(SATURATED, bound):
+            self.assertEqual(exposure.charge[pixel], value)
+            self.assertFalse(exposure.mask[pixel])
+            self.assertTrue(exposure.bounded[pixel])
+        self.assertEqual(int(exposure.bounded.sum()), len(SATURATED))
+        self.assertEqual(events.boundedPixels, {152800: len(SATURATED)})
+        self.assertEqual(self.saturation.calls, [152800])
+
+    def testWithoutASourceOfBoundsTheyStayMasked(self):
+        events = self.events(saturation=None)
+        _, exposure = events.events(self.history[11])
+        for pixel in SATURATED:
+            self.assertTrue(exposure.mask[pixel])
+        self.assertIsNone(exposure.bounded)
+        self.assertEqual(events.boundedPixels, {})
+
+    def testAVisitNoBoundCouldBeMeasuredForStaysMasked(self):
+        events = self.events(saturation=_Saturation(known=False))
+        _, exposure = events.events(self.history[11])
+        for pixel in SATURATED:
+            self.assertTrue(exposure.mask[pixel])
+        self.assertEqual(events.boundedPixels, {152800: 0})
+
+    def testADoseWithoutSaturatedPixelsAsksForNothing(self):
+        events = self.events(doses=lambda visit: _saturatedDose(visit, saturated=()))
+        _, exposure = events.events(self.history[11])
+        self.assertEqual(self.saturation.calls, [])
+        self.assertIsNone(exposure.bounded)
+        self.assertEqual(events.boundedPixels, {})
+
+    def testATemplateBringsItsBoundsScaled(self):
+        events = self.events()
+        (exposure,) = events.events(self.history[4])
+        template = self.history[3]
+        bound = self.expected(template)
+        for pixel, value in zip(SATURATED, bound):
+            self.assertAlmostEqual(float(exposure.charge[pixel]), float(value)*47.25/46.866, delta=0.5)
+            self.assertFalse(exposure.mask[pixel])
+            self.assertTrue(exposure.bounded[pixel])
+        # Measured for the template visit, with the template's own read 0 and light.
+        self.assertEqual(self.saturation.calls, [152423])
+        self.assertEqual(events.boundedPixels, {152446: len(SATURATED)})
+
+    def testAClippedHiddenExposureKeepsItsBounds(self):
+        rows = _rows()
+        rows[4]["start"] = f"{T0 + 3200.0 - 42.25:.3f}"      # 47.25 s of lamp ending 5 s into 152485
+        self.history = self.read(rows)
+        events = self.events()
+        byVisit = dict((visit.visit, evs) for visit, evs in events)
+        (hidden,) = byVisit[152446]
+        self.assertEqual([visit for visit, _ in events.clipped], [152446])
+        self.assertAlmostEqual(hidden.duration, 42.25, places=3)
+        for pixel in SATURATED:
+            self.assertTrue(hidden.bounded[pixel])
+            self.assertFalse(hidden.mask[pixel])
+
+    def testTheBoundGoesInBeforeTheFill(self):
+        # A pixel BAD in this ramp only, between a good pixel and a bounded one, is filled from both.
+        fillable = np.zeros(SHAPE, dtype=bool)
+        fillable[2, 4] = True
+        static = np.zeros(SHAPE, dtype=bool)
+
+        def doses(visit):
+            if visit.obsType == "comparison":
+                return _saturatedDose(visit, fillable=static, saturated=())
+            return _saturatedDose(visit, fillable=fillable, estimator="utr")
+
+        events = self.events(doses=doses, maxOneOffFraction=0.03)
+        visit = self.history[11]
+        _, exposure = events.events(visit)
+        bound = self.expected(visit)
+        self.assertTrue(exposure.filled[2, 4])
+        self.assertAlmostEqual(float(exposure.charge[2, 4]),
+                               0.5*(float(doses(visit).charge[1, 4]) + float(bound[0])), delta=0.5)
+        self.assertFalse(exposure.filled[3, 4])
+        self.assertTrue(exposure.bounded[3, 4])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
