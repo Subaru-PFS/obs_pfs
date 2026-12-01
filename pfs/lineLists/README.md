@@ -82,6 +82,14 @@ How the intensities were measured:
   the pipeline LSF and a spline continuum, on the clipped mean of the
   quartz-normalised spectra. Faint and undetected lines are kept, with their
   errors, so they can be cut on S/N downstream.
+- **LSF.** The PFI lists use the reduction's default LSF (`reduceExposure`
+  with `doArmLsf=False`, a Gaussian per arm), not the measured `armLsf`
+  calibration. With the measured LSF, faint lines next to bright ones (which
+  the measured LSF's wings partly absorb) change by large factors, and a few
+  unresolved companions rise above the LSF fit's 2% neighbour threshold (e.g.
+  Ne 640.2845, which would cause 640.402 to be rejected). The pipeline uses
+  the intensities only to rank lines and to set thresholds, so the default
+  LSF is adequate; the median line differs between the two by 0.4-2%.
 - **Exposure time.** The fluxes are divided by the mean of the pfsArms'
   exposure times. `pfsMerged.identity.expTime` is their sum (PIPE2D-1957).
 - **PFI and IIS scales differ.** The IIS (engineering-fibre) intensities are on
@@ -124,6 +132,12 @@ How the intensities were measured:
   in most fibres (Kr 760.364, 811.513, 830.039, 877.916, 893.114; Xe 882.183)
   are measured from the remaining fibres and their wings, and are less
   reliable; new exposures short enough not to saturate are needed.
+- **Lists rescaled from the regenerated PFI lists (PIPE2D-2004).** The
+  unmeasured lines of `Ar_IIS.txt`, `Kr_IIS.txt`, `Ne_IIS.txt` and
+  `HgCd.txt`'s Ar lines are scaled from the PFI lists (`--previous`), so they
+  were regenerated too. Their measured lines are unchanged; the scaled lines
+  change by ×1.076 (Kr_IIS), ×0.94–1.00 (Ne_IIS), ×0.989 (Ar_IIS) and
+  ×1.00–1.04 (HgCd).
 - **Lamp behaviour.** See "HgCd lamp warm-up" and "IIS He lamp" below.
 - **Future refit.** The intensities will be refit with the PFS LSF model once
   it includes the IIS/PFI fibre sizes and the halo around each line image.
