@@ -59,7 +59,7 @@ class ReadLampsTestCase(lsst.utils.tests.TestCase):
 
     def testGetLampsByDataType(self):
         """DATA-TYP decides a FLAT or OBJECT, except that a FLAT with an IIS lamp lit is an IIS
-        exposure (PIPE2D-1953)"""
+        exposure"""
         # A science-fiber quartz: a FLAT whose PFI lamp headers may say nothing.
         md = self.createLampMetadata([])
         md["DATA-TYP"] = "FLAT"

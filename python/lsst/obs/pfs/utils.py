@@ -69,7 +69,7 @@ def getLamps(md):
         # A flat is a quartz exposure, whatever the PFI lamp headers say. But an IIS
         # quartz is a FLAT too (W_IISQTH, "ImageQuality (Halogen)"), lit through the
         # engineering fibers, and only its IIS lamp headers tell it from a science-fiber
-        # quartz: when any IIS lamp is lit, those lamps are the answer (PIPE2D-1953).
+        # quartz: when any IIS lamp is lit, those lamps are the answer.
         engineering = {lamp for lamp in lamps if lamp.endswith("_eng")}
         return engineering if engineering else {"Quartz"}
 
