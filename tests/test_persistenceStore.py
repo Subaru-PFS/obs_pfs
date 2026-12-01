@@ -7,10 +7,12 @@ step in the header); a state file may also be written losslessly, and both
 kinds read back. The store lays files out as a pure function of the model
 tag, dose tag, night, visit and detector, and writes them atomically.
 """
+import csv
 import os
 import tempfile
 import shutil
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -19,7 +21,7 @@ from astropy.io import fits
 import lsst.utils.tests
 
 from lsst.obs.pfs.persistence.grids import BlockGrid, Parameter
-from lsst.obs.pfs.persistence.io import STATE_STEP, loadState, saveState
+from lsst.obs.pfs.persistence.io import STATE_STEP, atomicPath, loadState, saveState, writeAtomic
 from lsst.obs.pfs.persistence.models import SHARED_TAU, SumOfExponentials
 from lsst.obs.pfs.persistence.onset import Onset
 from lsst.obs.pfs.persistence.state import IntegratedVisit, PersistenceState
@@ -414,6 +416,84 @@ class OnsetTableTestCase(lsst.utils.tests.TestCase):
     def testWriteIsAtomic(self):
         path = self.store.writeOnsets(self.onsets, 20261101, 3)
         self.assertEqual(os.listdir(path.parent), [path.name])
+
+    def testTwoWritersOfOneTable(self):
+        # A second state pass writes the night's table while this one is part-way through its own.
+        other = {(152802, "u/run/a"): Onset(on=1.07, off=10.5, plateau=20.1, rms=0.5, nReads=9)}
+        realWriter = csv.writer
+        pending = [other]
+
+        def writer(handle):
+            if pending:
+                self.store.writeOnsets(pending.pop(), 20261101, 3)
+            return realWriter(handle)
+
+        with mock.patch("lsst.obs.pfs.persistence.store.csv.writer", side_effect=writer):
+            path = self.store.writeOnsets(self.onsets, 20261101, 3)
+        self.assertEqual(self.store.readOnsets(20261101, 3), self.onsets)
+        self.assertEqual(os.listdir(path.parent), [path.name])
+
+
+class AtomicWriteTestCase(lsst.utils.tests.TestCase):
+    """Files reach their names whole, whoever else is writing the same one."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="persistenceStore-")
+        self.path = os.path.join(self.root, "reads-155756-n1.fits")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def hdus(self, value):
+        return fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.full((3, 4), value, dtype=np.float32),
+                                                              name="IMAGE")])
+
+    def value(self):
+        with fits.open(self.path, memmap=False) as hdul:
+            return float(hdul["IMAGE"].data[0, 0])
+
+    def testEachWriterHasItsOwnHiddenFileBesideThePath(self):
+        with atomicPath(self.path) as first, atomicPath(self.path) as second:
+            self.assertNotEqual(first, second)
+            for temporary in (first, second):
+                self.assertEqual(str(temporary.parent), self.root)
+                self.assertTrue(temporary.name.startswith("."))
+                self.assertTrue(temporary.name.endswith(".fits"))
+                temporary.write_text("whole")
+        self.assertEqual(os.listdir(self.root), ["reads-155756-n1.fits"])
+
+    def testTheFileAppearsOnlyOnceItsWriterIsDone(self):
+        with atomicPath(self.path) as temporary:
+            temporary.write_text("whole")
+            self.assertFalse(os.path.exists(self.path))
+        with open(self.path) as fd:
+            self.assertEqual(fd.read(), "whole")
+
+    def testAFailedWriteKeepsTheOlderFile(self):
+        with open(self.path, "w") as fd:
+            fd.write("an older file")
+        with self.assertRaises(RuntimeError):
+            with atomicPath(self.path) as temporary:
+                temporary.write_text("half")
+                raise RuntimeError("interrupted")
+        with open(self.path) as fd:
+            self.assertEqual(fd.read(), "an older file")
+        self.assertEqual(os.listdir(self.root), ["reads-155756-n1.fits"])
+
+    def testTwoWritersOfOneFile(self):
+        # A second state pass writes and renames the same file while this one is still writing.
+        realWrite = fits.HDUList.writeto
+        pending = [self.hdus(2.0)]
+
+        def writeto(hdus, *args, **kwargs):
+            realWrite(hdus, *args, **kwargs)
+            if pending:
+                writeAtomic(pending.pop(), self.path)
+
+        with mock.patch.object(fits.HDUList, "writeto", autospec=True, side_effect=writeto):
+            writeAtomic(self.hdus(1.0), self.path)
+        self.assertEqual(self.value(), 1.0)
+        self.assertEqual(os.listdir(self.root), ["reads-155756-n1.fits"])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

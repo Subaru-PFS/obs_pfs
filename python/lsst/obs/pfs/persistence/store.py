@@ -27,7 +27,6 @@ write is atomic and creates the directories it needs.
 from __future__ import annotations
 
 import csv
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -36,7 +35,7 @@ import numpy as np
 from astropy.io import fits
 
 from .grids import nativeArray
-from .io import STATE_STEP, loadFits, loadState, saveFits, saveState, writeAtomic
+from .io import STATE_STEP, atomicPath, loadFits, loadState, saveFits, saveState, writeAtomic
 from .onset import Onset
 from .saturation import SaturationReads
 from .state import PersistenceState
@@ -271,15 +270,13 @@ class PersistenceStore:
         """
         path = self.onsetsPath(dayObs, spectrograph)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name("." + path.name)
-        with open(temporary, "w", newline="") as handle:
+        with atomicPath(path) as temporary, open(temporary, "w", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(_ONSET_COLUMNS)
             for (visit, collection), onset in sorted(onsets.items()):
                 values = ["", "", "", "", ""] if onset is None else [
                     onset.nReads, repr(onset.on), repr(onset.off), repr(onset.plateau), repr(onset.rms)]
                 writer.writerow([int(visit), collection] + values)
-        os.replace(temporary, path)
         return path
 
     def readOnsets(self, dayObs: int, spectrograph: int) -> Dict[Tuple[int, str], Optional[Onset]]:

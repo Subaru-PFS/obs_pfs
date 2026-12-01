@@ -39,8 +39,10 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterator, Mapping, Optional
 
 import numpy as np
 from astropy.io import fits
@@ -50,8 +52,8 @@ from .models import MODEL_REGISTRY
 from .state import IntegratedVisit, PersistenceState
 from .types import PersistenceModel
 
-__all__ = ("saveFits", "loadFits", "saveState", "loadState", "writeAtomic", "provenanceToHdu",
-           "provenanceFromHdu", "packageVersion", "STATE_STEP")
+__all__ = ("saveFits", "loadFits", "saveState", "loadState", "atomicPath", "writeAtomic",
+           "provenanceToHdu", "provenanceFromHdu", "packageVersion", "STATE_STEP")
 
 #: The store's quantisation step for trapped charge, e-.
 STATE_STEP = 0.1
@@ -68,22 +70,30 @@ def packageVersion() -> str:
         return "unknown"
 
 
-def writeAtomic(hdus: fits.HDUList, path: str | Path) -> None:
-    """Write ``hdus`` to ``path`` via a hidden file in the same directory.
+@contextmanager
+def atomicPath(path: str | Path) -> Iterator[Path]:
+    """A hidden file beside ``path`` to write to, renamed over ``path`` on a clean exit.
 
-    A reader never sees a partial file: the data go to ``.<name>`` and are
-    renamed over ``path`` once complete. Every extension gets a checksum.
+    A reader never sees a partial file, and an exception leaves ``path`` as
+    it was. The hidden file is the writer's own, so processes writing the
+    same ``path`` at once each put a whole file there, the last to finish
+    last. It keeps ``path``'s suffix.
     """
     path = Path(path)
-    temporary = path.with_name("." + path.name)
-    for hdu in hdus[1:]:
-        hdu.add_checksum()
+    temporary = path.with_name(f".{os.getpid()}-{uuid.uuid4().hex[:8]}.{path.name}")
     try:
-        hdus.writeto(temporary, overwrite=True)
+        yield temporary
         os.replace(temporary, path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
+
+
+def writeAtomic(hdus: fits.HDUList, path: str | Path) -> None:
+    """Write ``hdus`` to ``path`` through `atomicPath`, with a checksum on every extension."""
+    for hdu in hdus[1:]:
+        hdu.add_checksum()
+    with atomicPath(path) as temporary:
+        hdus.writeto(temporary, overwrite=True)
 
 
 def provenanceToHdu(provenance: Mapping[str, Any], name: str = "PROVENANCE") -> fits.BinTableHDU:
