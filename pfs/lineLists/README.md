@@ -113,7 +113,11 @@ How the intensities were measured:
   (`Ar.txt` for HgCd's Ar lines) as `--previous`. The measured lines are
   unchanged. HgCd's Ar scale is now the median ratio of its S/N > 30 Ar lines
   (×10^-3.55, previously 10^-3.52).
-  `HgAr_IIS.txt` and `He_IIS.txt` weren't affected.
+  `HgAr_IIS.txt` and `He_IIS.txt` were left as they were. Regenerating
+  `HgAr_IIS.txt` with `measureLineIntensities.py` would change it: its
+  unmeasured Ar lines would fall by ×0.60 (the median measured/previous Ar
+  ratio is now 0.125, against 0.208), and the 763.721 Ar I / 763.730 Hg I
+  blend would be split 50:50 instead of being given entirely to Ar.
 - **Cosmic-ray damage in the PFI lists (fixed in PIPE2D-2004).** The PFI
   exposures are the third of same-lamp triplets. The lists were first
   measured from a reduction with the default cosmic-ray grouping, which masked
