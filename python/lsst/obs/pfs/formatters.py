@@ -8,6 +8,8 @@ from lsst.obs.base.formatters.fitsGeneric import FitsGenericFormatter
 from lsst.obs.base import FitsRawFormatterBase
 from lsst.afw.image import Exposure, makeExposure, makeMaskedImage, FilterLabel
 from lsst.resources import ResourcePath
+from pfs.datamodel import PfsFiberArray
+from pfs.datamodel.pfsTargetSpectra import PfsTargetSpectra
 
 from .loadCamera import loadCamera
 from .filterDefinitions import pfsFilterDefinitions
@@ -201,11 +203,54 @@ class PfsFiberArraySetFormatter(FitsGenericFormatter):
         raise ValueError(f"Unknown component {component}")
 
 
+def convertFiberArray(spectrum: PfsFiberArray, pytype: type) -> PfsFiberArray:
+    """Convert a spectrum to a subclass of its type
+
+    The spectra in a `PfsTargetSpectra` are ``datamodel`` types, but the
+    storage classes for single spectra (e.g., ``PfsObject``) are subclasses
+    (from ``drp_stella``), which the butler won't convert to.
+
+    Parameters
+    ----------
+    spectrum : `pfs.datamodel.PfsFiberArray`
+        Spectrum to convert.
+    pytype : `type`
+        Desired type.
+
+    Returns
+    -------
+    spectrum : `pfs.datamodel.PfsFiberArray`
+        Spectrum of the desired type, if it is a subclass of the spectrum's
+        type; otherwise, the original spectrum.
+    """
+    if isinstance(spectrum, pytype) or not issubclass(pytype, type(spectrum)):
+        return spectrum
+    return pytype(
+        spectrum.target,
+        spectrum.observations,
+        spectrum.wavelength,
+        spectrum.flux,
+        spectrum.mask,
+        spectrum.sky,
+        spectrum.covar,
+        spectrum.covar2,
+        spectrum.flags,
+        spectrum.metadata,
+        spectrum.fluxTable,
+        spectrum.notes,
+    )
+
+
 class PfsTargetSpectraFormatter(FitsGenericFormatter):
     """Formatter for PfsTargetSpectra
 
     Provides the 'single' component, that extracts a single spectrum, and the
     'lsf' component, the line-spread function of the spectra.
+
+    The ``objId`` (or ``obj_id``) parameter selects the spectrum for the
+    'single' component. For the full dataset, it selects a subset of the
+    spectra (an `int` or a list of `int`); only those spectra are read, and the
+    line-spread function is not read.
     """
     PfsTargetSpectraClass: str = ""  # Subclasses must override
 
@@ -216,26 +261,33 @@ class PfsTargetSpectraFormatter(FitsGenericFormatter):
         cls = getattr(module, cls_name)
 
         path = self.file_descriptor.location.path
-        spectra = cls.readFits(path)
-        if component is None:
-            return spectra
-
         parameters = self.file_descriptor.parameters
         if parameters is None:
             parameters = {}
+        if "objId" in parameters and "obj_id" in parameters:
+            raise ValueError("objId and obj_id both specified")
+        objId = parameters.get("objId", parameters.get("obj_id"))
 
-        # This is inefficient, but it makes it very easy without implementing I/O
+        # Can we read only the spectra we want?
+        canSelect = issubclass(cls, PfsTargetSpectra) and component in (None, "single")
+        if canSelect and objId is not None:
+            try:
+                spectra = cls.readFits(path, objId)
+            except KeyError as exc:
+                raise ValueError(f"objId={objId} not found in spectra at {path}") from exc
+        else:
+            spectra = cls.readFits(path)
+        if component is None:
+            return spectra
+
         if component == "single":
             # Don't care about catId, because all spectra in this file should have the same catId
-            if "objId" in parameters and "obj_id" in parameters:
-                raise ValueError("objId and obj_id both specified")
-            objId = parameters.get("objId", parameters.get("obj_id"))
             select = [target for target in spectra if target.objId == objId]
             if not select:
                 raise ValueError(f"objId={objId} not found in spectra at {path}")
             if len(select) > 1:
                 raise ValueError(f"objId={objId} found multiple times in spectra at {path}")
-            return spectra[select.pop()]
+            return convertFiberArray(spectra[select.pop()], self.file_descriptor.readStorageClass.pytype)
         if component == "lsf":
             lsf = spectra.lsf
             if lsf is None:
