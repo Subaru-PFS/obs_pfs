@@ -67,7 +67,6 @@ formatters:
   ArmLsfModel: lsst.daf.butler.formatters.pickle.PickleFormatter  # deprecated: the lsfModel datasets
   ArmLsf: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
   LsfLineSet: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
-  NevenPsf: lsst.daf.butler.formatters.pickle.PickleFormatter
   MultipagePdfFigure: pfs.drp.qa.formatters.PdfMatplotlibFormatter
   QaDict: lsst.daf.butler.formatters.pickle.PickleFormatter
   ImageCube: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter

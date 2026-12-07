@@ -75,6 +75,25 @@ class ImageCube:
         else:
             self.nreads = 0
 
+    def __reduce__(self):
+        """How to pickle
+
+        We can't pickle the open file handles. For a cube backed by a file,
+        we pickle the path (the file is re-opened when unpickling) along with
+        any images that have been read or set; for an in-memory cube, we pickle
+        the images.
+        """
+        fits = None if self._path is not None else self.fits
+        return _unpickleImageCube, (
+            type(self),
+            self._path,
+            fits,
+            self.metadata,
+            self._images,
+            self.nreads,
+            self._closeOnDel,
+        )
+
     @property
     def reader(self) -> Optional[fitsio.FITS]:
         """The cfitsio reader for the backing file, or None if in memory."""
@@ -355,3 +374,45 @@ class ImageCube:
             The image cube.
         """
         return cls.fromFile(path)
+
+
+def _unpickleImageCube(
+    cls: type[ImageCube],
+    path: Optional[str],
+    fits: Optional[astropy.io.fits.HDUList],
+    metadata: "PropertyList",
+    images: dict[int, ImageF],
+    nreads: int,
+    closeOnDel: bool,
+) -> ImageCube:
+    """Construct an ImageCube when unpickling
+
+    Parameters
+    ----------
+    cls : `type`
+        Class to construct.
+    path : `str` or `None`
+        Path to the FITS file backing the cube, or `None` for an in-memory
+        cube.
+    fits : `astropy.io.fits.HDUList` or `None`
+        FITS file for an in-memory cube, or `None` for a file-backed cube.
+    metadata : `lsst.daf.base.PropertyList`
+        Metadata (FITS header) for the images.
+    images : `dict` [`int`, `lsst.afw.image.ImageF`]
+        Images that have been read or set.
+    nreads : `int`
+        Number of images in the cube.
+    closeOnDel : `bool`
+        Close the FITS file when the instance is deleted?
+
+    Returns
+    -------
+    cube : `ImageCube`
+        Unpickled cube.
+    """
+    if path is not None:
+        fits = astropy.io.fits.open(path)
+    self = cls(fits, metadata, closeOnDel=closeOnDel, path=path)
+    self._images.update(images)
+    self.nreads = nreads
+    return self

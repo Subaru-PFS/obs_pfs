@@ -32,7 +32,6 @@ datastore:
     ArmLsfModel: lsst.daf.butler.formatters.pickle.PickleFormatter  # deprecated: the lsfModel datasets
     ArmLsf: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
     LsfLineSet: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
-    NevenPsf: lsst.daf.butler.formatters.pickle.PickleFormatter
     MultipagePdfFigure: pfs.drp.qa.formatters.PdfMatplotlibFormatter
     QaDict: lsst.daf.butler.formatters.pickle.PickleFormatter
     ImageCube: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
@@ -132,7 +131,7 @@ storageClasses:
   PfsZCandidates:
     pytype: pfs.datamodel.pfsZCandidates.PfsZCandidates
   SkyModel:
-    pytype: pfs.drp.stella.sky2d.SkyModel
+    pytype: pfs.drp.stella.subtractSky2d.SkyModel
   FocalPlaneFunction:
     pytype: pfs.drp.stella.focalPlaneFunction.FocalPlaneFunction
   ArcLineSet:
@@ -149,8 +148,6 @@ storageClasses:
     pytype: pfs.drp.stella.spectraLsf.SpectraLsf
   LsfLineSet:
     pytype: pfs.drp.stella.lsfLine.LsfLineSet
-  NevenPsf:
-    pytype: pfs.drp.stella.NevenPsfContinued.NevenPsf
   MultipagePdfFigure:
     pytype: pfs.drp.qa.storageClasses.MultipagePdfFigure
   QaDict:
