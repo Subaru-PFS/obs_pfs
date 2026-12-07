@@ -8,6 +8,7 @@ from lsst.obs.base.formatters.fitsGeneric import FitsGenericFormatter
 from lsst.obs.base import FitsRawFormatterBase
 from lsst.afw.image import Exposure, makeExposure, makeMaskedImage, FilterLabel
 from lsst.resources import ResourcePath
+from pfs.datamodel.pfsTargetSpectra import PfsTargetSpectra
 
 from .loadCamera import loadCamera
 from .filterDefinitions import pfsFilterDefinitions
@@ -206,6 +207,11 @@ class PfsTargetSpectraFormatter(FitsGenericFormatter):
 
     Provides the 'single' component, that extracts a single spectrum, and the
     'lsf' component, the line-spread function of the spectra.
+
+    The ``objId`` (or ``obj_id``) parameter selects the spectrum for the
+    'single' component. For the full dataset, it selects a subset of the
+    spectra (an `int` or a list of `int`); only those spectra are read, and the
+    line-spread function is not read.
     """
     PfsTargetSpectraClass: str = ""  # Subclasses must override
 
@@ -216,20 +222,27 @@ class PfsTargetSpectraFormatter(FitsGenericFormatter):
         cls = getattr(module, cls_name)
 
         path = self.file_descriptor.location.path
-        spectra = cls.readFits(path)
-        if component is None:
-            return spectra
-
         parameters = self.file_descriptor.parameters
         if parameters is None:
             parameters = {}
+        if "objId" in parameters and "obj_id" in parameters:
+            raise ValueError("objId and obj_id both specified")
+        objId = parameters.get("objId", parameters.get("obj_id"))
 
-        # This is inefficient, but it makes it very easy without implementing I/O
+        # Can we read only the spectra we want?
+        canSelect = issubclass(cls, PfsTargetSpectra) and component in (None, "single")
+        if canSelect and objId is not None:
+            try:
+                spectra = cls.readFits(path, objId)
+            except KeyError as exc:
+                raise ValueError(f"objId={objId} not found in spectra at {path}") from exc
+        else:
+            spectra = cls.readFits(path)
+        if component is None:
+            return spectra
+
         if component == "single":
             # Don't care about catId, because all spectra in this file should have the same catId
-            if "objId" in parameters and "obj_id" in parameters:
-                raise ValueError("objId and obj_id both specified")
-            objId = parameters.get("objId", parameters.get("obj_id"))
             select = [target for target in spectra if target.objId == objId]
             if not select:
                 raise ValueError(f"objId={objId} not found in spectra at {path}")
