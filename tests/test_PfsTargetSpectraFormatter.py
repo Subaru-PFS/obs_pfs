@@ -11,8 +11,14 @@ from lsst.daf.butler import Butler, Config, DatasetType, DimensionConfig
 from lsst.utils import getPackageDir
 from pfs.datamodel import FluxTable, MaskHelper, Observations, PfsObject, Target, TargetType
 from pfs.datamodel.drp import PfsCoadd
+from lsst.obs.pfs.formatters import convertFiberArray
 
 from testUtils import closeButler, loadScript
+
+try:
+    from pfs.drp.stella.datamodel import PfsObject as PfsObjectDrp
+except ImportError:
+    PfsObjectDrp = None
 
 # Storage classes that don't require drp_stella (which isn't available when
 # obs_pfs is built): the standard PfsCoadd storage class's 'single' component
@@ -109,6 +115,12 @@ def makeCoadd(objId: list[int], length: int = 100) -> PfsCoadd:
     return PfsCoadd(spectra, dict(BAR=2))
 
 
+class LocalPfsObject(PfsObject):
+    """A subclass of PfsObject, standing in for drp_stella's"""
+
+    pass
+
+
 class PfsTargetSpectraFormatterTestCase(lsst.utils.tests.TestCase):
     """Test reading subsets of PfsCoadd through the butler"""
 
@@ -174,6 +186,33 @@ class PfsTargetSpectraFormatterTestCase(lsst.utils.tests.TestCase):
 
         with self.assertRaises(ValueError):
             self.get("testCoaddDatamodel.single", parameters=dict(objId=12345))
+
+    def testConvertFiberArray(self):
+        """Convert a spectrum to a subclass, as for drp_stella's PfsObject"""
+        spectrum = self.coadd[30]
+        converted = convertFiberArray(spectrum, LocalPfsObject)
+        self.assertIsInstance(converted, LocalPfsObject)
+        self.assertSpectrumEqual(converted, spectrum)
+        np.testing.assert_array_equal(converted.covar2, spectrum.covar2)
+        self.assertIs(converted.fluxTable, spectrum.fluxTable)
+        self.assertIs(converted.notes, spectrum.notes)
+        self.assertEqual(converted.flags.flags, spectrum.flags.flags)
+
+        # No conversion if already the desired type, or if not a subclass
+        self.assertIs(convertFiberArray(spectrum, PfsObject), spectrum)
+        self.assertIs(convertFiberArray(spectrum, PfsCoadd), spectrum)
+
+    @unittest.skipIf(PfsObjectDrp is None, "drp_stella is not available")
+    def testSingleDrpStella(self):
+        """Read a single spectrum with the standard storage class
+
+        This is drp_stella's PfsObject, so this test only runs when drp_stella
+        is available; testSingle and testConvertFiberArray cover the same code
+        without it.
+        """
+        spectrum = self.get("testCoadd.single", parameters=dict(objId=30))
+        self.assertIsInstance(spectrum, PfsObjectDrp)
+        self.assertSpectrumEqual(spectrum, self.coadd[30])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

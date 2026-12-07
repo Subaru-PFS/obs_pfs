@@ -8,6 +8,7 @@ from lsst.obs.base.formatters.fitsGeneric import FitsGenericFormatter
 from lsst.obs.base import FitsRawFormatterBase
 from lsst.afw.image import Exposure, makeExposure, makeMaskedImage, FilterLabel
 from lsst.resources import ResourcePath
+from pfs.datamodel import PfsFiberArray
 from pfs.datamodel.pfsTargetSpectra import PfsTargetSpectra
 
 from .loadCamera import loadCamera
@@ -202,6 +203,44 @@ class PfsFiberArraySetFormatter(FitsGenericFormatter):
         raise ValueError(f"Unknown component {component}")
 
 
+def convertFiberArray(spectrum: PfsFiberArray, pytype: type) -> PfsFiberArray:
+    """Convert a spectrum to a subclass of its type
+
+    The spectra in a `PfsTargetSpectra` are ``datamodel`` types, but the
+    storage classes for single spectra (e.g., ``PfsObject``) are subclasses
+    (from ``drp_stella``), which the butler won't convert to.
+
+    Parameters
+    ----------
+    spectrum : `pfs.datamodel.PfsFiberArray`
+        Spectrum to convert.
+    pytype : `type`
+        Desired type.
+
+    Returns
+    -------
+    spectrum : `pfs.datamodel.PfsFiberArray`
+        Spectrum of the desired type, if it is a subclass of the spectrum's
+        type; otherwise, the original spectrum.
+    """
+    if isinstance(spectrum, pytype) or not issubclass(pytype, type(spectrum)):
+        return spectrum
+    return pytype(
+        spectrum.target,
+        spectrum.observations,
+        spectrum.wavelength,
+        spectrum.flux,
+        spectrum.mask,
+        spectrum.sky,
+        spectrum.covar,
+        spectrum.covar2,
+        spectrum.flags,
+        spectrum.metadata,
+        spectrum.fluxTable,
+        spectrum.notes,
+    )
+
+
 class PfsTargetSpectraFormatter(FitsGenericFormatter):
     """Formatter for PfsTargetSpectra
 
@@ -248,7 +287,7 @@ class PfsTargetSpectraFormatter(FitsGenericFormatter):
                 raise ValueError(f"objId={objId} not found in spectra at {path}")
             if len(select) > 1:
                 raise ValueError(f"objId={objId} found multiple times in spectra at {path}")
-            return spectra[select.pop()]
+            return convertFiberArray(spectra[select.pop()], self.file_descriptor.readStorageClass.pytype)
         if component == "lsf":
             lsf = spectra.lsf
             if lsf is None:
