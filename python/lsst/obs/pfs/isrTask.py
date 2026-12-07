@@ -639,7 +639,7 @@ def _utrVariance(image, nread, readNoise, utrWeighted):
 
 
 def lookupDefects(datasetType, registry, dataId, collections):
-    """Look up defects
+    """Look up a calibration whose dimensions include 'detector'
 
     We need to determine the appropriate 'detector' value from arm,spectrograph.
 
@@ -656,8 +656,8 @@ def lookupDefects(datasetType, registry, dataId, collections):
 
     Returns
     -------
-    refs : `list` of `lsst.daf.butler.Reference`
-        The references to the bias or dark frame.
+    refs : `list` [`lsst.daf.butler.DatasetRef` or `None`]
+        The calibration found; `None` if there is none.
     """
     results = list(registry.queryDimensionRecords("detector", dataId=dataId))
     if len(results) != 1:
@@ -667,6 +667,26 @@ def lookupDefects(datasetType, registry, dataId, collections):
     return [registry.findDataset(
         datasetType, collections=collections, dataId=dataId, timespan=dataId.timespan, detector=detector,
     )]
+
+
+def relabelMediumResolutionLinearizer(linearizer, detector):
+    """Label a medium-resolution linearizer with the detector of its CCD
+
+    An arm=m raw carries the detector of its CCD, ``r<n>``, while the
+    linearizer of detector ``m<n>`` holds the curves of that same CCD.
+    Any other linearizer is left unchanged, for
+    `lsst.ip.isr.Linearizer.validate` to check against ``detector``.
+
+    Parameters
+    ----------
+    linearizer : `lsst.ip.isr.Linearizer`
+        Linearizer to relabel; modified in place.
+    detector : `lsst.afw.cameraGeom.Detector`
+        Detector of the exposure to linearize.
+    """
+    name = detector.getName()
+    if name.startswith("r") and linearizer.getMetadata().get("DET_NAME") == "m" + name[1:]:
+        linearizer.updateMetadata(detector=detector)
 
 
 def lookupCrosstalkSources(datasetType, registry, dataId, collections):
@@ -959,9 +979,10 @@ class PfsIsrConnections(PipelineTaskConnections, dimensions=("instrument", "visi
         name='linearizer',
         storageClass="Linearizer",
         doc="Linearity correction calibration.",
-        dimensions=["instrument", "arm", "spectrograph"],
+        dimensions=["instrument", "detector", "arm", "spectrograph"],
         isCalibration=True,
-        minimum=0,  # can fall back to cameraGeom
+        minimum=0,  # none for arm=n; required for the CCDs in adjustQuantum
+        lookupFunction=lookupDefects,
     )
     opticsTransmission = PrerequisiteConnection(
         name="transmission_optics",
@@ -1113,10 +1134,14 @@ class PfsIsrConnections(PipelineTaskConnections, dimensions=("instrument", "visi
             self.outputs.remove("outputStatistics")
 
     def adjustQuantum(self, inputs, outputs, label, dataId):
-        """Adjust the quantum graph to remove arm=n biases"""
+        """Adjust the quantum graph to remove arm=n biases, and require a
+        linearizer for the CCDs
+        """
         expRefs = inputs["ccdExposure"][1][0]
         arm = expRefs.dataId["arm"]
         adjusted = {}
+        if arm != "n" and "linearizer" in inputs and not inputs["linearizer"][1]:
+            raise FileNotFoundError(f"No linearizer found for {dataId}")
         if arm == "n":
             # We don't want the bias for arm=n
             connection, oldRefs = inputs["bias"]
@@ -1163,7 +1188,7 @@ but if you have a sufficiently large cosmic ray flux you might want to reconside
         self.overscan.fitType = "AKIMA_SPLINE"
         self.overscan.order = 30
         self.fwhm = 2.5
-        self.doLinearize = False
+        self.doLinearize = True
         self.doCrosstalk = False
         self.doBrighterFatter = False
         self.doFringe = False
@@ -1320,7 +1345,6 @@ class PfsIsrTask(ipIsr.IsrTask):
         selectNirDark(inputs)
 
         assert self.config.doCrosstalk is False
-        assert self.config.doLinearize is False  # We're not set up to do CCD linearization yet
 
         if self.config.doDefect is True:
             if "defects" in inputs and inputs['defects'] is not None:
@@ -1495,6 +1519,9 @@ class PfsIsrTask(ipIsr.IsrTask):
                           excess, (">" if doBrokenRedShutter else "<="),
                           self.config.brokenRedShutter.maximumAllowedParallelOverscanFraction, flux,
                           ("" if doBrokenRedShutter else "; assuming not broken"))
+
+        if self.config.doLinearize and kwargs.get("linearizer") is not None:
+            relabelMediumResolutionLinearizer(kwargs["linearizer"], ccdExposure.getDetector())
 
         detName = ccdExposure.getDetector().getName()
         darkBBoxes = self.config.darkBBoxes
