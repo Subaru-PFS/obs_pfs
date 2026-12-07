@@ -111,6 +111,16 @@ class PfsRaw:
         self._obsInfo: Optional[ObservationInfo] = None
         self._visitInfo: Optional[VisitInfo] = None
 
+    def __reduce__(self):
+        """How to pickle
+
+        The detector, ObservationInfo and VisitInfo are derived from the
+        metadata, so we don't pickle them (they're not all pickleable, and the
+        detector involves reading the camera). We keep the metadata, since it
+        may have been modified.
+        """
+        return type(self), (self.path, self.pfsCategory), dict(_metadata=self._metadata)
+
     @property
     def metadata(self) -> "PropertyList":
         """Return the metadata"""
