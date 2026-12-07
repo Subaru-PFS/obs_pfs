@@ -639,7 +639,7 @@ def _utrVariance(image, nread, readNoise, utrWeighted):
 
 
 def lookupDefects(datasetType, registry, dataId, collections):
-    """Look up defects
+    """Look up a calibration whose dimensions include 'detector'
 
     We need to determine the appropriate 'detector' value from arm,spectrograph.
 
@@ -959,9 +959,9 @@ class PfsIsrConnections(PipelineTaskConnections, dimensions=("instrument", "visi
         name='linearizer',
         storageClass="Linearizer",
         doc="Linearity correction calibration.",
-        dimensions=["instrument", "arm", "spectrograph"],
+        dimensions=["instrument", "detector", "arm", "spectrograph"],
         isCalibration=True,
-        minimum=0,  # can fall back to cameraGeom
+        lookupFunction=lookupDefects,
     )
     opticsTransmission = PrerequisiteConnection(
         name="transmission_optics",
@@ -1320,7 +1320,6 @@ class PfsIsrTask(ipIsr.IsrTask):
         selectNirDark(inputs)
 
         assert self.config.doCrosstalk is False
-        assert self.config.doLinearize is False  # We're not set up to do CCD linearization yet
 
         if self.config.doDefect is True:
             if "defects" in inputs and inputs['defects'] is not None:
