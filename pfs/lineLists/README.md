@@ -120,7 +120,8 @@ How the intensities were measured:
 - **Unmeasured lines.** In `HgCd.txt` and the IIS lists, lines outside the PFS
   range or otherwise unmeasured get their previous intensity, scaled by the
   median measured/previous ratio, and have no error. In Ar, Kr, Ne and Xe.txt
-  they keep their catalogue values. A previous intensity that is itself a
+  they keep the intensities they had: catalogue values, except for the lines
+  under "Lines that couldn't be measured". A previous intensity that is itself a
   catalogue value gives a scaled intensity that is uncertain by a factor of a
   few (catalogue/measured ratios scatter by about 0.5 dex). The IIS lists'
   measured/previous ratios also depend on the arm (b is 2–4× lower than r:
@@ -168,7 +169,8 @@ How the intensities were measured:
   than 5% of fibres (the threshold at which the LSF fit drops a line) are
   measured from the remaining fibres and their wings, and are less reliable:
   Kr 760.364 (99%), 811.513 (100%, and now the brightest line in `Kr.txt`),
-  830.039, 830.367 and 830.548 (82%),
+  810.625 and 810.659 (100%; not fitted, see "Lines that couldn't be
+  measured"), 830.039, 830.367 and 830.548 (82%),
   877.541, 877.646, 877.916 and 878.266 (88%), 893.114 (65%) and 828.984 (5%);
   Xe 882.183 (78%); Ar 912.547 (18%); in `HgCd.txt`, Hg 546.227 (46%) and
   Ar 545.317 (22%, inside 546.227's mask).
@@ -177,10 +179,11 @@ How the intensities were measured:
   unmeasured lines of `Ar_IIS.txt`, `Kr_IIS.txt`, `Ne_IIS.txt` and
   `HgCd.txt`'s Ar lines are scaled from the PFI lists (`--previous`), so they
   were regenerated too. Compared with master, the scaled lines change by
-  ×1.086 (Kr_IIS), ×0.94–1.00 (Ne_IIS), ×0.989 (Ar_IIS) and ×0.78–0.82
+  ×1.067 (Kr_IIS), ×0.94–1.00 (Ne_IIS), ×0.989 (Ar_IIS) and ×0.78–0.82
   (HgCd, whose Ar scale is now 2.2×10^-4; see "Unmeasured lines"). The
-  bright measured lines change by less than 0.5%, except in `Kr_IIS.txt` (up
-  to 6%): pixels where only one fibre is unmasked are now used, not dropped.
+  bright measured lines of the IIS lists change by up to 0.6%, and in
+  `Kr_IIS.txt` by up to 5.6%: pixels where only one fibre is unmasked are now
+  used, not dropped.
 - **Lamp behaviour.** See "HgCd lamp warm-up" and "IIS He lamp" below.
 - **Future refit.** The intensities will be refit with the PFS LSF model once
   it includes the IIS/PFI fibre sizes and the halo around each line image.
