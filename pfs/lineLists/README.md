@@ -24,7 +24,7 @@ drp_stella's `bin.src`; run a script with `--help` for its options.
 For example, the intensities of `HgCd.txt` and `Ar_IIS.txt` are measured with
 
     measureLineIntensities.py HgCd.txt HgCd.txt --collection u/rhl/pfi-arcs-master2 --visit 148323 \
-        --previous Ar.txt
+        --previous Ar.txt --minPreviousFrac 0.01
     measureLineIntensities.py Ar_IIS.txt Ar_IIS.txt --collection u/rhl/iis-arcs --visit 148141 \
         --engineering --integratedSN 30 --previous Ar.txt
 
@@ -90,6 +90,25 @@ How the intensities were measured:
   Ne 640.2845, which would cause 640.402 to be rejected). The pipeline uses
   the intensities only to rank lines and to set thresholds, so the default
   LSF is adequate; the median line differs between the two by 0.4-2%.
+  Since PIPE2D-1940 the merged spectra's LSF (`CombinedLsf`) includes the
+  broadening by resampling onto the merged wavelength grid (0.08 nm pixels).
+  At fibre 1000 its rms is 1.05–1.08 pixels in b, 1.42–1.45 in r and
+  1.35–1.47 in n, against 1.01 (b) and 1.36 (r, n) in `u/rhl/shaka-arc`,
+  which the lists were first measured from. Most of PIPE2D-2004's change to
+  the bright lines comes from this wider LSF, not from the cosmic-ray and
+  saturation fixes: a profile 5% too narrow underestimates a line's flux by
+  about 2.5%, and the bright (S/N > 30) lines rose by a median of 2–3% (Kr
+  1.8%), whereas the new tool changes them by 0.2–0.8% from the same
+  reduction. The fit uses one fibre's LSF (fibre 1000) for the mean of all
+  fibres.
+- **Lines beside brighter ones.** A line within about 1 nm of a line several
+  times brighter isn't determined by the fit: its residuals around bright
+  lines are 2–7% of their peaks, more than many such companions' fluxes
+  (0.2–4%). The intensity of such a line depends on the LSF model, whichever
+  is used, and can change by large factors between measurements or be zero:
+  Ar 707.0685, Ne 614.421, 635.361, 794.633 and 863.769 and Hg 820.29 were
+  bright (S/N > 30) and are now zero. `intensityErr` is the statistical error
+  of the fit only, and doesn't include this.
 - **Exposure time.** The fluxes are divided by the mean of the pfsArms'
   exposure times. `pfsMerged.identity.expTime` is their sum (PIPE2D-1957).
 - **PFI and IIS scales differ.** The IIS (engineering-fibre) intensities are on
@@ -103,7 +122,18 @@ How the intensities were measured:
   median measured/previous ratio, and have no error. In Ar, Kr, Ne and Xe.txt
   they keep their catalogue values. A previous intensity that is itself a
   catalogue value gives a scaled intensity that is uncertain by a factor of a
-  few (catalogue/measured ratios scatter by about 0.5 dex).
+  few (catalogue/measured ratios scatter by about 0.5 dex). The IIS lists'
+  measured/previous ratios also depend on the arm (b is 2–4× lower than r:
+  Kr_IIS/Kr 0.53 against 1.02, Ne_IIS/Ne 0.006 against 0.023), so a scaled
+  line in b can be that much too bright. `HgCd.txt`'s Ar scale uses only the
+  Ar lines at least 1% of `Ar.txt`'s brightest (`--minPreviousFrac 0.01`):
+  the fainter ones are mostly Hg or Cd flux, with measured/previous ratios
+  10–10^5 times those of the brighter ones.
+- **Lines that couldn't be measured.** A line that was measured before but
+  can't be fitted now keeps its previous intensity, without an error or
+  `EMPIRICAL_INTENSITY`. There are 18: Kr 810.625 and 810.659 (inside the
+  saturation mask of 811.513), twelve Ne lines at 401–487 nm, Xe 616.564,
+  620.801 and 684.673, and Hg 1033.51.
 - **The ×12 correction (PIPE2D-1957) was once over-applied** to scaled lines
   whose previous intensity was a catalogue value: 25 lines in `Ar_IIS.txt`,
   65 in `Kr_IIS.txt`, 147 in `Ne_IIS.txt` and `HgCd.txt`'s 25 Ar lines
@@ -130,18 +160,27 @@ How the intensities were measured:
 - **Saturation in the PFI lists (fixed in PIPE2D-2004).** The PFI arcs are
   saturated in many fibres (Kr 148320 in all but 5 of 2394). Fibres with a
   saturated pixel used to be dropped entirely, so `Kr.txt` was measured from 5
-  fibres (one HOME and four broken), and its scale was 15% high. Now only the
-  pixels within 10 pixels of a saturated pixel are ignored, and fibres whose
-  status says to ignore their flux (or BAD_PSF) are excluded. Lines saturated
-  in most fibres (Kr 760.364, 811.513, 830.039, 877.916, 893.114; Xe 882.183)
-  are measured from the remaining fibres and their wings, and are less
-  reliable; new exposures short enough not to saturate are needed.
+  fibres (one HOME and four broken). Its unsaturated bright lines were 1.8%
+  low, like the other lamps' (see "LSF"), and its 263 lines below S/N 30 were
+  too bright (they are now a median 25% lower). Now only the pixels within 10
+  pixels of a saturated pixel are ignored, and fibres whose status says to
+  ignore their flux (or BAD_PSF) are excluded. Lines within the mask in more
+  than 5% of fibres (the threshold at which the LSF fit drops a line) are
+  measured from the remaining fibres and their wings, and are less reliable:
+  Kr 760.364 (99%), 811.513 (100%, and now the brightest line in `Kr.txt`),
+  830.039, 830.367 and 830.548 (82%),
+  877.541, 877.646, 877.916 and 878.266 (88%), 893.114 (65%) and 828.984 (5%);
+  Xe 882.183 (78%); Ar 912.547 (18%); in `HgCd.txt`, Hg 546.227 (46%) and
+  Ar 545.317 (22%, inside 546.227's mask).
+  New exposures short enough not to saturate are needed (PIPE2D-2054).
 - **Lists rescaled from the regenerated PFI lists (PIPE2D-2004).** The
   unmeasured lines of `Ar_IIS.txt`, `Kr_IIS.txt`, `Ne_IIS.txt` and
   `HgCd.txt`'s Ar lines are scaled from the PFI lists (`--previous`), so they
-  were regenerated too. Their measured lines are unchanged; the scaled lines
-  change by ×1.076 (Kr_IIS), ×0.94–1.00 (Ne_IIS), ×0.989 (Ar_IIS) and
-  ×1.00–1.04 (HgCd).
+  were regenerated too. Compared with master, the scaled lines change by
+  ×1.086 (Kr_IIS), ×0.94–1.00 (Ne_IIS), ×0.989 (Ar_IIS) and ×0.78–0.82
+  (HgCd, whose Ar scale is now 2.2×10^-4; see "Unmeasured lines"). The
+  bright measured lines change by less than 0.5%, except in `Kr_IIS.txt` (up
+  to 6%): pixels where only one fibre is unmasked are now used, not dropped.
 - **Lamp behaviour.** See "HgCd lamp warm-up" and "IIS He lamp" below.
 - **Future refit.** The intensities will be refit with the PFS LSF model once
   it includes the IIS/PFI fibre sizes and the halo around each line image.
