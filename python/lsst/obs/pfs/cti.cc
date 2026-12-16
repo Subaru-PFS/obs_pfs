@@ -1,3 +1,5 @@
+#include <limits>
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -18,17 +20,22 @@ namespace pfs {
 namespace {
 
 
-template <typename T>
+template <typename T, typename Transfers>
 void declareMethods(py::class_<TrapModel> & cls) {
+    double const nan = std::numeric_limits<double>::quiet_NaN();
     cls.def(
         "simulate",
-        &TrapModel::simulate<T>,
-        "image"_a, "transfers"_a, "reverse"_a=false
+        py::overload_cast<ndarray::Array<T, 2, 1> const&, Transfers const&, bool, double>(
+            &TrapModel::simulate<T>, py::const_
+        ),
+        "image"_a, "transfers"_a, "reverse"_a=false, "maxTransfers"_a=nan
     );
     cls.def(
         "correct",
-        &TrapModel::correct<T>,
-        "image"_a, "transfers"_a, "reverse"_a=false, "iterations"_a=3
+        py::overload_cast<ndarray::Array<T, 2, 1> const&, Transfers const&, bool, int, double>(
+            &TrapModel::correct<T>, py::const_
+        ),
+        "image"_a, "transfers"_a, "reverse"_a=false, "iterations"_a=3, "maxTransfers"_a=nan
     );
 }
 
@@ -59,8 +66,10 @@ PYBIND11_MODULE(cti, mod) {
     cls.def_property_readonly("chargeScale", &TrapModel::getChargeScale);
     cls.def_property_readonly("numExpress", &TrapModel::getNumExpress);
     // double first, so that float64 arrays aren't converted to float32
-    declareMethods<double>(cls);
-    declareMethods<float>(cls);
+    declareMethods<double, ndarray::Array<double, 1, 1>>(cls);
+    declareMethods<double, ndarray::Array<double, 2, 1>>(cls);
+    declareMethods<float, ndarray::Array<double, 1, 1>>(cls);
+    declareMethods<float, ndarray::Array<double, 2, 1>>(cls);
     cls.def(py::pickle(
         [](TrapModel const& self) {
             return py::make_tuple(

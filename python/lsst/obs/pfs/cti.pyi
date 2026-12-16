@@ -24,7 +24,18 @@ class TrapModel:
     def chargeScale(self) -> float: ...
     @property
     def numExpress(self) -> int: ...
-    def simulate(self, image: np.ndarray, transfers: np.ndarray, reverse: bool = False) -> None: ...
+    def simulate(
+        self,
+        image: np.ndarray,
+        transfers: np.ndarray,
+        reverse: bool = False,
+        maxTransfers: float = np.nan,
+    ) -> None: ...
     def correct(
-        self, image: np.ndarray, transfers: np.ndarray, reverse: bool = False, iterations: int = 3
+        self,
+        image: np.ndarray,
+        transfers: np.ndarray,
+        reverse: bool = False,
+        iterations: int = 3,
+        maxTransfers: float = np.nan,
     ) -> None: ...

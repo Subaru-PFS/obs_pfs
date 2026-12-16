@@ -25,16 +25,22 @@ if HAS_DRP_STELLA:
 CTI_FILENAME = os.path.join(OBS_PFS_DIR, "pfs", "cti", "ctiParams.json")
 
 
-def referenceSimulate(image, transfers, density, tau, beta, threshold, chargeScale=1000.0, numExpress=5):
+def referenceSimulate(
+    image, transfers, density, tau, beta, threshold, chargeScale=1000.0, numExpress=5, maxTransfers=None
+):
     """Pure-python implementation of TrapModel.simulate (rows in readout order)
 
-    This is the implementation used to measure the trap models.
+    This is the implementation used to measure the trap models. ``transfers``
+    is per row, or per pixel.
     """
     pixels = np.array(image, dtype=float)
+    transfers = np.asarray(transfers, dtype=float)
+    if transfers.ndim == 1:
+        transfers = np.broadcast_to(transfers[:, None], pixels.shape)
     density = np.asarray(density, dtype=float)
     beta = np.asarray(beta, dtype=float)
     release = 1.0 - np.exp(-1.0 / np.asarray(tau, dtype=float))
-    block = transfers.max() / numExpress
+    block = (transfers.max() if maxTransfers is None else maxTransfers) / numExpress
 
     def reachable(packet, species):
         level = np.clip(packet - threshold, 0.0, None) / chargeScale
@@ -45,15 +51,15 @@ def referenceSimulate(image, transfers, density, tau, beta, threshold, chargeSca
         occupancy = [reachable(pixels[0], ss) for ss in range(len(density))]
         for row in range(pixels.shape[0]):
             mult = multiplier[row]
-            if mult <= 0:
-                continue
+            active = mult > 0
+            safeMult = np.where(active, mult, 1.0)
             packet = pixels[row]
             for ss in range(len(density)):
-                released = occupancy[ss] * release[ss]
+                released = np.where(active, occupancy[ss] * release[ss], 0.0)
                 occupancy[ss] = occupancy[ss] - released
                 packet = packet + released * mult
                 capture = np.clip(reachable(packet, ss) - occupancy[ss], 0.0, None)
-                capture = np.minimum(capture, np.clip(packet, 0.0, None) / mult)
+                capture = np.where(active, np.minimum(capture, np.clip(packet, 0.0, None) / safeMult), 0.0)
                 packet = packet - capture * mult
                 occupancy[ss] = occupancy[ss] + capture
             pixels[row] = packet
@@ -108,6 +114,38 @@ class TrapModelTestCase(lsst.utils.tests.TestCase):
                     self.assertLess((image - self.image)[line].sum(), 0)
                     self.assertGreater((image - self.image)[trail].sum(), 0)
 
+    def testPixelTransfers(self):
+        """Test simulate with transfers for each pixel"""
+        transfers = self.transfers[:, None] + 100.0 * np.arange(self.numColumns)[None, :]
+        maxTransfers = transfers.max() + 1000.0
+        for params in MODELS:
+            model = self.makeModel(params)
+            for reverse in (False, True):
+                with self.subTest(params=params, reverse=reverse):
+                    image = self.image.copy()
+                    model.simulate(image, transfers, reverse, maxTransfers)
+                    if reverse:
+                        expected = referenceSimulate(
+                            self.image[::-1], transfers[::-1], **params, maxTransfers=maxTransfers
+                        )[::-1]
+                    else:
+                        expected = referenceSimulate(
+                            self.image, transfers, **params, maxTransfers=maxTransfers
+                        )
+                    self.assertFloatsAlmostEqual(image, expected, atol=1.0e-10, rtol=0.0)
+
+                    # Each column is independent, given the same maxTransfers
+                    column = self.image[:, 3:4].copy()
+                    model.simulate(column, transfers[:, 3].copy(), reverse, maxTransfers)
+                    self.assertFloatsAlmostEqual(column[:, 0], image[:, 3], atol=1.0e-10, rtol=0.0)
+
+                    # Inverse
+                    truth = self.image + 50.0
+                    corrected = truth.copy()
+                    model.simulate(corrected, transfers, reverse, maxTransfers)
+                    model.correct(corrected, transfers, reverse, 5, maxTransfers)
+                    self.assertFloatsAlmostEqual(corrected, truth, atol=0.05, rtol=0.0)
+
     def testCorrect(self):
         """Test that correct inverts simulate
 
@@ -161,6 +199,8 @@ class TrapModelTestCase(lsst.utils.tests.TestCase):
         model = self.makeModel(MODELS[0])
         with self.assertRaises(Exception):
             model.simulate(self.image.copy(), self.transfers[:-1])
+        with self.assertRaises(Exception):
+            model.simulate(self.image.copy(), np.zeros((self.numRows, self.numColumns - 1)))
 
     def testPickle(self):
         """Test that TrapModel can be pickled (for multiprocessing)"""

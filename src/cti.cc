@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "ndarray.h"
@@ -50,7 +51,8 @@ TrapModel::TrapModel(
 
 void TrapModel::_simulate(
     ndarray::Array<double, 2, 2> const& image,
-    ndarray::Array<double, 1, 1> const& transfers
+    ndarray::Array<double, 2, 2> const& transfers,
+    double maxTransfers
 ) const {
     std::size_t const numRows = image.getShape()[0];
     std::size_t const numColumns = image.getShape()[1];
@@ -58,7 +60,12 @@ void TrapModel::_simulate(
     if (numRows == 0 || numColumns == 0) {
         return;
     }
-    double const maxTransfers = *std::max_element(transfers.begin(), transfers.end());
+    if (!std::isfinite(maxTransfers)) {
+        maxTransfers = -std::numeric_limits<double>::infinity();
+        for (std::size_t yy = 0; yy < numRows; ++yy) {
+            maxTransfers = std::max(maxTransfers, *std::max_element(transfers[yy].begin(), transfers[yy].end()));
+        }
+    }
     if (maxTransfers <= 0 || std::none_of(_density.begin(), _density.end(), [](double dd) { return dd > 0; })) {
         return;
     }
@@ -84,24 +91,25 @@ void TrapModel::_simulate(
         }
         double const start = express*block;
         for (std::size_t yy = 0; yy < numRows; ++yy) {
-            double const mult = std::clamp(transfers[yy] - start, 0.0, block);
-            if (mult <= 0) {
-                continue;  // no transfers in this block: nothing changes
-            }
             auto row = image[yy];
-            for (std::size_t ss = 0; ss < numSpecies; ++ss) {
-                double const rate = release[ss];
-                double * occ = occupancy.data() + ss*numColumns;
-                for (std::size_t xx = 0; xx < numColumns; ++xx) {
-                    double packet = row[xx];
-                    double const released = occ[xx]*rate;
-                    occ[xx] -= released;
-                    packet += released*mult;
-                    double capture = std::max(reachable(packet, ss) - occ[xx], 0.0);
-                    capture = std::min(capture, std::max(packet, 0.0)/mult);
-                    row[xx] = packet - capture*mult;
-                    occ[xx] += capture;
+            auto rowTransfers = transfers[yy];
+            for (std::size_t xx = 0; xx < numColumns; ++xx) {
+                double const mult = std::clamp(rowTransfers[xx] - start, 0.0, block);
+                if (mult <= 0) {
+                    continue;  // no transfers in this block: nothing changes
                 }
+                double packet = row[xx];
+                for (std::size_t ss = 0; ss < numSpecies; ++ss) {
+                    double & occ = occupancy[ss*numColumns + xx];
+                    double const released = occ*release[ss];
+                    occ -= released;
+                    packet += released*mult;
+                    double capture = std::max(reachable(packet, ss) - occ, 0.0);
+                    capture = std::min(capture, std::max(packet, 0.0)/mult);
+                    packet -= capture*mult;
+                    occ += capture;
+                }
+                row[xx] = packet;
             }
         }
     }
@@ -139,23 +147,42 @@ void fromReadoutOrder(
 }
 
 
-ndarray::Array<double, 1, 1> orderTransfers(ndarray::Array<double, 1, 1> const& transfers, bool reverse) {
-    ndarray::Array<double, 1, 1> result = ndarray::copy(transfers);
-    if (reverse) {
-        std::reverse(result.begin(), result.end());
-    }
-    return result;
-}
-
-
+// Transfers for each pixel, with rows in readout order, from the transfers of each row
 template <typename T>
-void checkShapes(ndarray::Array<T, 2, 1> const& image, ndarray::Array<double, 1, 1> const& transfers) {
-    if (transfers.size() != image.getShape()[0]) {
+ndarray::Array<double, 2, 2> broadcastTransfers(
+    ndarray::Array<T, 2, 1> const& image,
+    ndarray::Array<double, 1, 1> const& transfers,
+    bool reverse
+) {
+    std::size_t const numRows = image.getShape()[0];
+    if (transfers.size() != numRows) {
         throw LSST_EXCEPT(
             lsst::pex::exceptions::LengthError,
             "transfers must have one element for each row of the image"
         );
     }
+    ndarray::Array<double, 2, 2> result = ndarray::allocate(image.getShape());
+    for (std::size_t yy = 0; yy < numRows; ++yy) {
+        result[reverse ? numRows - 1 - yy : yy].deep() = transfers[yy];
+    }
+    return result;
+}
+
+
+// Transfers for each pixel, with rows in readout order
+template <typename T>
+ndarray::Array<double, 2, 2> orderTransfers(
+    ndarray::Array<T, 2, 1> const& image,
+    ndarray::Array<double, 2, 1> const& transfers,
+    bool reverse
+) {
+    if (transfers.getShape() != image.getShape()) {
+        throw LSST_EXCEPT(
+            lsst::pex::exceptions::LengthError,
+            "transfers must have the same shape as the image"
+        );
+    }
+    return toReadoutOrder(transfers, reverse);
 }
 
 }  // anonymous namespace
@@ -165,12 +192,47 @@ template <typename T>
 void TrapModel::simulate(
     ndarray::Array<T, 2, 1> const& image,
     ndarray::Array<double, 1, 1> const& transfers,
-    bool reverse
+    bool reverse,
+    double maxTransfers
 ) const {
-    checkShapes(image, transfers);
+    ndarray::Array<double, 2, 2> const ordTransfers = broadcastTransfers(image, transfers, reverse);
     ndarray::Array<double, 2, 2> ordered = toReadoutOrder(image, reverse);
-    _simulate(ordered, orderTransfers(transfers, reverse));
+    _simulate(ordered, ordTransfers, maxTransfers);
     fromReadoutOrder(ordered, image, reverse);
+}
+
+
+template <typename T>
+void TrapModel::simulate(
+    ndarray::Array<T, 2, 1> const& image,
+    ndarray::Array<double, 2, 1> const& transfers,
+    bool reverse,
+    double maxTransfers
+) const {
+    ndarray::Array<double, 2, 2> const ordTransfers = orderTransfers(image, transfers, reverse);
+    ndarray::Array<double, 2, 2> ordered = toReadoutOrder(image, reverse);
+    _simulate(ordered, ordTransfers, maxTransfers);
+    fromReadoutOrder(ordered, image, reverse);
+}
+
+
+template <typename T>
+void TrapModel::_correct(
+    ndarray::Array<T, 2, 1> const& image,
+    ndarray::Array<double, 2, 2> const& transfers,
+    bool reverse,
+    int iterations,
+    double maxTransfers
+) const {
+    ndarray::Array<double, 2, 2> const observed = toReadoutOrder(image, reverse);
+    ndarray::Array<double, 2, 2> estimate = ndarray::copy(observed);
+    ndarray::Array<double, 2, 2> readout = ndarray::allocate(observed.getShape());
+    for (int ii = 0; ii < iterations; ++ii) {
+        readout.deep() = estimate;
+        _simulate(readout, transfers, maxTransfers);
+        estimate.deep() += observed - readout;
+    }
+    fromReadoutOrder(estimate, image, reverse);
 }
 
 
@@ -179,29 +241,38 @@ void TrapModel::correct(
     ndarray::Array<T, 2, 1> const& image,
     ndarray::Array<double, 1, 1> const& transfers,
     bool reverse,
-    int iterations
+    int iterations,
+    double maxTransfers
 ) const {
-    checkShapes(image, transfers);
-    ndarray::Array<double, 1, 1> const ordTransfers = orderTransfers(transfers, reverse);
-    ndarray::Array<double, 2, 2> const observed = toReadoutOrder(image, reverse);
-    ndarray::Array<double, 2, 2> estimate = ndarray::copy(observed);
-    ndarray::Array<double, 2, 2> readout = ndarray::allocate(observed.getShape());
-    for (int ii = 0; ii < iterations; ++ii) {
-        readout.deep() = estimate;
-        _simulate(readout, ordTransfers);
-        estimate.deep() += observed - readout;
-    }
-    fromReadoutOrder(estimate, image, reverse);
+    _correct(image, broadcastTransfers(image, transfers, reverse), reverse, iterations, maxTransfers);
+}
+
+
+template <typename T>
+void TrapModel::correct(
+    ndarray::Array<T, 2, 1> const& image,
+    ndarray::Array<double, 2, 1> const& transfers,
+    bool reverse,
+    int iterations,
+    double maxTransfers
+) const {
+    _correct(image, orderTransfers(image, transfers, reverse), reverse, iterations, maxTransfers);
 }
 
 
 // Explicit instantiation
 #define INSTANTIATE(TYPE) \
 template void TrapModel::simulate( \
-    ndarray::Array<TYPE, 2, 1> const&, ndarray::Array<double, 1, 1> const&, bool \
+    ndarray::Array<TYPE, 2, 1> const&, ndarray::Array<double, 1, 1> const&, bool, double \
+) const; \
+template void TrapModel::simulate( \
+    ndarray::Array<TYPE, 2, 1> const&, ndarray::Array<double, 2, 1> const&, bool, double \
 ) const; \
 template void TrapModel::correct( \
-    ndarray::Array<TYPE, 2, 1> const&, ndarray::Array<double, 1, 1> const&, bool, int \
+    ndarray::Array<TYPE, 2, 1> const&, ndarray::Array<double, 1, 1> const&, bool, int, double \
+) const; \
+template void TrapModel::correct( \
+    ndarray::Array<TYPE, 2, 1> const&, ndarray::Array<double, 2, 1> const&, bool, int, double \
 ) const;
 
 INSTANTIATE(float);
