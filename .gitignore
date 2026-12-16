@@ -1,4 +1,7 @@
 *.pyc
+*.os
+*.so
+*.dylib
 
 python/lsst/obs/pfs/version.py
 python/lsst_obs_pfs.dist-info
