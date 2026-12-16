@@ -1,8 +1,10 @@
+import json
 import os
 import pickle
 import unittest
 
 import numpy as np
+import yaml
 
 import lsst.utils.tests
 from lsst.afw.image import ExposureF
@@ -231,6 +233,24 @@ class CtiCorrectionTestCase(lsst.utils.tests.TestCase):
                 for model in models[device]["parallel"].values():
                     self.assertTrue(np.all(model.density > 0))
                     self.assertGreater(model.threshold, 0)
+
+    def testReadYaml(self):
+        """Test reading the models from YAML (as written by the butler)"""
+        with open(CTI_FILENAME) as fd:
+            params = json.load(fd)
+        with lsst.utils.tests.getTempFilePath(".yaml") as filename:
+            with open(filename, "w") as fd:
+                yaml.dump(params, fd)
+            fromYaml = readCtiModels(filename)
+        fromJson = readCtiModels(CTI_FILENAME)
+        self.assertEqual(set(fromYaml), set(fromJson))
+        for device in fromJson:
+            for amp, model in fromJson[device]["parallel"].items():
+                other = fromYaml[device]["parallel"][amp]
+                self.assertFloatsEqual(other.density, model.density)
+                self.assertFloatsEqual(other.tau, model.tau)
+                self.assertFloatsEqual(other.beta, model.beta)
+                self.assertEqual(other.threshold, model.threshold)
 
     def testDeviceName(self):
         self.assertEqual(ctiDeviceName("b2"), "b2")

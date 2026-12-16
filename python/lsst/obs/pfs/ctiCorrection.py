@@ -6,8 +6,9 @@ away from the amplifier by up to ~0.1 pix (PIPE2D-2069). The traps are
 described by a volume-driven model (`lsst.obs.pfs.cti.TrapModel`) per
 amplifier and transfer direction, measured from arc exposure-time ladders.
 
-The models are read from a JSON file (``CtiCorrectionConfig.filename``; by
-default ``pfs/cti/ctiParams.json`` in this package), which has the form::
+The models are read from a JSON or YAML file (``CtiCorrectionConfig.filename``;
+by default ``pfs/cti/ctiParams.json`` in this package; e.g., the ``ctiParams``
+dataset written by drp_stella's ``FitCtiTask``), which has the form::
 
     {
         "chargeScale": 1000.0,
@@ -41,6 +42,7 @@ from types import SimpleNamespace
 from typing import Dict, Optional
 
 import numpy as np
+import yaml
 
 from lsst.pex.config import Config, Field
 from lsst.pipe.base import Task
@@ -48,7 +50,7 @@ from lsst.utils import getPackageDir
 
 from .cti import TrapModel
 
-__all__ = ("readCtiModels", "ampReadoutOrder", "CtiCorrectionConfig", "CtiCorrectionTask")
+__all__ = ("readCtiModels", "makeCtiModels", "ampReadoutOrder", "CtiCorrectionConfig", "CtiCorrectionTask")
 
 
 DIRECTIONS = ("parallel", "serial")
@@ -75,12 +77,13 @@ def ctiDeviceName(detectorName: str) -> str:
 
 
 def readCtiModels(filename: str, onlyApplied: bool = True) -> Dict[str, Dict[str, Dict[int, TrapModel]]]:
-    """Read CTI models from a JSON file
+    """Read CTI models from a JSON or YAML file
 
     Parameters
     ----------
     filename : `str`
-        Name of the JSON file.
+        Name of the file: JSON, or YAML if the extension is ``.yaml`` or
+        ``.yml`` (as written by the butler for the ``ctiParams`` dataset).
     onlyApplied : `bool`, optional
         Only read models flagged to be applied?
 
@@ -91,7 +94,30 @@ def readCtiModels(filename: str, onlyApplied: bool = True) -> Dict[str, Dict[str
         (``parallel`` or ``serial``) and amplifier index.
     """
     with open(filename) as fd:
-        params = json.load(fd)
+        if os.path.splitext(filename)[1].lower() in (".yaml", ".yml"):
+            params = yaml.safe_load(fd)
+        else:
+            params = json.load(fd)
+    return makeCtiModels(params, onlyApplied)
+
+
+def makeCtiModels(params: dict, onlyApplied: bool = True) -> Dict[str, Dict[str, Dict[int, TrapModel]]]:
+    """Make CTI models from their parameters
+
+    Parameters
+    ----------
+    params : `dict`
+        Parameters of the CTI models, in the format described in the module
+        documentation.
+    onlyApplied : `bool`, optional
+        Only make models flagged to be applied?
+
+    Returns
+    -------
+    models : `dict` [`str`: `dict` [`str`: `dict` [`int`: `TrapModel`]]]
+        Trap models, indexed by device (e.g., ``b1``), direction
+        (``parallel`` or ``serial``) and amplifier index.
+    """
     chargeScale = float(params.get("chargeScale", 1000.0))
     numExpress = int(params.get("numExpress", 5))
     models: Dict[str, Dict[str, Dict[int, TrapModel]]] = {}
@@ -99,7 +125,7 @@ def readCtiModels(filename: str, onlyApplied: bool = True) -> Dict[str, Dict[str
         models[device] = {}
         for direction, values in directions.items():
             if direction not in DIRECTIONS:
-                raise RuntimeError(f"Unrecognised CTI direction for {device} in {filename}: {direction}")
+                raise RuntimeError(f"Unrecognised CTI direction for {device}: {direction}")
             if onlyApplied and not values.get("apply", True):
                 continue
             tau = np.atleast_1d(np.array(values["tau"], dtype=float))
