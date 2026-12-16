@@ -159,7 +159,7 @@ class TrapModelTestCase(lsst.utils.tests.TestCase):
         for params in MODELS:
             model = self.makeModel(params)
             for dtype in (np.float64, np.float32):
-                with self.subTest(params=params, dtype=dtype):
+                with self.subTest(params=params, dtype=np.dtype(dtype).name):
                     image = truth.astype(dtype)
                     model.simulate(image, self.transfers)
                     change = np.abs(image - truth).max()
