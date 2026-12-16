@@ -54,6 +54,7 @@ from . import h4Linearity
 from .h4Linearity.chunking import rowChunks
 from .maskPlanes import addObsPfsMaskPlanes
 from .overscan import PfsOverscanCorrectionTask
+from .ctiCorrection import CtiCorrectionTask
 from pfs.drp.stella.crosstalk import PfsCrosstalkTask
 
 ___all__ = ["IsrTask", "IsrTaskConfig"]
@@ -1157,6 +1158,12 @@ but if you have a sufficiently large cosmic ray flux you might want to reconside
         target=PfsOverscanCorrectionTask,
         doc="Overscan subtraction task for image segments.",
     )
+    doCti = pexConfig.Field(
+        dtype=bool,
+        default=False,
+        doc="Correct the CCDs for charge-transfer inefficiency (after overscan subtraction)?",
+    )
+    cti = pexConfig.ConfigurableField(target=CtiCorrectionTask, doc="Charge-transfer inefficiency correction")
 
     def setDefaults(self):
         super().setDefaults()
@@ -1179,6 +1186,8 @@ but if you have a sufficiently large cosmic ray flux you might want to reconside
         super().validate()
         if self.doApplyGains:
             raise RuntimeError("doApplyGains must be False: gains are applied automatically.")
+        if self.doCti and not self.doOverscan:
+            raise RuntimeError("doCti requires doOverscan: the CTI correction must follow overscan subtraction.")
 
         for detName, bboxStr in self.darkBBoxes.items():
             try:
@@ -1293,6 +1302,10 @@ class PfsIsrTask(ipIsr.IsrTask):
 
     Methods have been split into subtasks that can be redirected appropriately.
     """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.makeSubtask("cti")
 
     def ensureExposure(self, inputExp, camera=None, detectorNum=None):
         if isinstance(inputExp, afwImage.DecoratedImageU):
@@ -1423,6 +1436,32 @@ class PfsIsrTask(ipIsr.IsrTask):
         addObsPfsMaskPlanes(results.exposure)
         return results
 
+    def overscanCorrection(self, ccdExposure, amp):
+        """Apply overscan correction in place, followed by the CTI correction
+
+        The CTI correction (``config.doCti``) operates on the raw amplifier
+        segment, so it is applied here, immediately after the overscan
+        subtraction and before the CCD is assembled.
+
+        Parameters
+        ----------
+        ccdExposure : `lsst.afw.image.Exposure`
+            Exposure to have overscan correction performed.
+        amp : `lsst.afw.cameraGeom.Amplifer`
+            The amplifier to consider while correcting the overscan.
+
+        Returns
+        -------
+        overscanResults : `lsst.pipe.base.Struct`
+            Result struct; see `lsst.ip.isr.IsrTask.overscanCorrection`.
+        """
+        results = super().overscanCorrection(ccdExposure, amp)
+        if self.config.doCti and results is not None:
+            if self.cti.run(ccdExposure, amp):
+                ccdExposure.metadata["PFS ISR CTI APPLIED"] = True
+                ccdExposure.metadata["PFS ISR CTI FILE"] = os.path.basename(self.cti.filename)
+        return results
+
     def updateVariance(self, ampExposure, amp, overscanImage=None, ptcDataset=None):
         """Set the variance plane using the gain and read noise
 
@@ -1504,6 +1543,7 @@ class PfsIsrTask(ipIsr.IsrTask):
             kwargs["dark"] = kwargs["dark"].clone()
             kwargs["dark"].maskedImage *= 0         # disable dark correction
 
+        ccdExposure.metadata["PFS ISR CTI APPLIED"] = False  # set by overscanCorrection if applied
         results = super().run(ccdExposure, **kwargs)
         exposure = results.exposure
 
