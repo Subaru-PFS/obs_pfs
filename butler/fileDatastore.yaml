@@ -49,6 +49,7 @@ formatters:
   FiberTraceSet: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
   PfsFiberNorms: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
   PfsThetaPhiModel: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
+  PfsThetaPhiHome: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
   PfsThetaPhiFine: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
   ThetaPhiFineQa: lsst.obs.base.formatters.fitsGeneric.FitsGenericFormatter
   DetectorMap: lsst.obs.pfs.formatters.DetectorMapFormatter
