@@ -263,35 +263,35 @@ CCDs : &CCDs
         amplifiers:
             "0":
                 <<: *A0
-                gain : 1.05
+                gain : 1.0513
                 readNoise : 3.54
             "1":
                 <<: *A1
-                gain : 1.03
+                gain : 1.0356
                 readNoise : 3.29
             "2":
                 <<: *A2
-                gain : 1.03
+                gain : 1.0409
                 readNoise : 3.36
             "3":
                 <<: *A3
-                gain : 1.05
+                gain : 1.0555
                 readNoise : 4.35
             "4":
                 <<: *A4
-                gain : 1.1
+                gain : 1.1146
                 readNoise : 3.6
             "5":
                 <<: *A5
-                gain : 1.1
+                gain : 1.1054
                 readNoise : 3.5
             "6":
                 <<: *A6
-                gain : 1.1
+                gain : 1.1058
                 readNoise : 4.34
             "7":
                 <<: *A7
-                gain : 1.06
+                gain : 1.0582
                 readNoise : 3.84
     m1 :  # m1 is actually r1
         <<: *r1
@@ -306,35 +306,35 @@ CCDs : &CCDs
         amplifiers:
             "0":
                 <<: *A0
-                gain : 1.21
+                gain : 1.2035
                 readNoise : 4.02
             "1":
                 <<: *A1
-                gain : 1.17
+                gain : 1.1652
                 readNoise : 3.89
             "2":
                 <<: *A2
-                gain : 1.19
+                gain : 1.1945
                 readNoise : 3.96
             "3":
                 <<: *A3
-                gain : 1.14
+                gain : 1.1531
                 readNoise : 3.91
             "4":
                 <<: *A4
-                gain : 1.18
+                gain : 1.1834
                 readNoise : 3.96
             "5":
                 <<: *A5
-                gain : 1.17
+                gain : 1.1765
                 readNoise : 3.89
             "6":
                 <<: *A6
-                gain : 1.19
+                gain : 1.1791
                 readNoise : 3.96
             "7":
                 <<: *A7
-                gain : 1.14
+                gain : 1.1338
                 readNoise : 4.35
 
     n1 : &n1
@@ -363,35 +363,35 @@ CCDs : &CCDs
       amplifiers:
         "0":
           <<: *A0
-          gain: 1.19
+          gain: 1.2083
           readNoise: 4.05
         "1":
           <<: *A1
-          gain: 2.37
+          gain: 2.3988
           readNoise: 5.01
         "2":
           <<: *A2
-          gain: 1.2
+          gain: 1.2078
           readNoise: 3.79
         "3":
           <<: *A3
-          gain: 1.23
+          gain: 1.2367
           readNoise: 3.84
         "4":
           <<: *A4
-          gain: 1.23
+          gain: 1.2601
           readNoise: 3.91
         "5":
           <<: *A5
-          gain: 1.22
+          gain: 1.2418
           readNoise: 3.8
         "6":
           <<: *A6
-          gain: 1.24
+          gain: 1.2594
           readNoise: 3.88
         "7":
           <<: *A7
-          gain: 1.22
+          gain: 1.2206
           readNoise: 3.99
     r2: &r2
       <<: *CCD
@@ -402,35 +402,35 @@ CCDs : &CCDs
       amplifiers:
         "0":
           <<: *A0
-          gain: 1.03
+          gain: 1.0380
           readNoise: 3.59
         "1":
           <<: *A1
-          gain: 1.07
+          gain: 1.0521
           readNoise: 3.56
         "2":
           <<: *A2
-          gain: 1.06
+          gain: 1.0429
           readNoise: 3.63
         "3":
           <<: *A3
-          gain: 1.05
+          gain: 1.0420
           readNoise: 3.58
         "4":
           <<: *A4
-          gain: 1.04
+          gain: 1.0291
           readNoise: 3.61
         "5":
           <<: *A5
-          gain: 1.02
+          gain: 1.0232
           readNoise: 4.34
         "6":
           <<: *A6
-          gain: 1.04
+          gain: 1.0308
           readNoise: 4.11
         "7":
           <<: *A7
-          gain: 1.06
+          gain: 1.0540
           readNoise: 3.62
     n2:
       <<: *n1
@@ -460,35 +460,35 @@ CCDs : &CCDs
       amplifiers:
         "0":
           <<: *A0
-          gain: 1.21
+          gain: 1.2134
           readNoise: 3.8
         "1":
           <<: *A1
-          gain: 1.22
+          gain: 1.2304
           readNoise: 3.68
         "2":
           <<: *A2
-          gain: 1.24
+          gain: 1.2435
           readNoise: 3.74
         "3":
           <<: *A3
-          gain: 1.19
+          gain: 1.1935
           readNoise: 3.75
         "4":
           <<: *A4
-          gain: 1.16
+          gain: 1.1671
           readNoise: 3.9
         "5":
           <<: *A5
-          gain: 1.19
+          gain: 1.1932
           readNoise: 3.72
         "6":
           <<: *A6
-          gain: 1.21
+          gain: 1.2044
           readNoise: 3.78
         "7":
           <<: *A7
-          gain: 1.21
+          gain: 1.2189
           readNoise: 3.74
     r3: &r3
       <<: *CCD
@@ -517,35 +517,35 @@ CCDs : &CCDs
       amplifiers:
         "0":
           <<: *A0
-          gain: 1.07
+          gain: 1.0631
           readNoise: 3.76
         "1":
           <<: *A1
-          gain: 1.07
+          gain: 1.0704
           readNoise: 3.52
         "2":
           <<: *A2
-          gain: 1.06
+          gain: 1.0579
           readNoise: 3.51
         "3":
           <<: *A3
-          gain: 1.05
+          gain: 1.0531
           readNoise: 3.63
         "4":
           <<: *A4
-          gain: 1.03
+          gain: 1.0203
           readNoise: 3.3
         "5":
           <<: *A5
-          gain: 1.04
+          gain: 1.0313
           readNoise: 3.36
         "6":
           <<: *A6
-          gain: 1.04
+          gain: 1.0379
           readNoise: 3.47
         "7":
           <<: *A7
-          gain: 1.07
+          gain: 1.0769
           readNoise: 3.56
     n3:
       <<: *n1
@@ -576,35 +576,35 @@ CCDs : &CCDs
       amplifiers:
         "0":
           <<: *A0
-          gain: 1.18
+          gain: 1.2015
           readNoise: 4.1
         "1":
           <<: *A1
-          gain: 1.16
+          gain: 1.1771
           readNoise: 3.75
         "2":
           <<: *A2
-          gain: 1.17
+          gain: 1.1862
           readNoise: 3.83
         "3":
           <<: *A3
-          gain: 1.18
+          gain: 1.1853
           readNoise: 3.84
         "4":
           <<: *A4
-          gain: 1.22
+          gain: 1.2367
           readNoise: 4.2
         "5":
           <<: *A5
-          gain: 1.2
+          gain: 1.2292
           readNoise: 3.79
         "6":
           <<: *A6
-          gain: 1.24
+          gain: 1.2358
           readNoise: 3.87
         "7":
           <<: *A7
-          gain: 1.16
+          gain: 1.1855
           readNoise: 3.93
     r4: &r4
       <<: *CCD
@@ -615,35 +615,35 @@ CCDs : &CCDs
       amplifiers:
         "0":
           <<: *A0
-          gain: 1.1
+          gain: 1.1184
           readNoise: 3.57
         "1":
           <<: *A1
-          gain: 1.07
+          gain: 1.0851
           readNoise: 3.52
         "2":
           <<: *A2
-          gain: 1.07
+          gain: 1.0742
           readNoise: 3.3
         "3":
           <<: *A3
-          gain: 1.05
+          gain: 1.0522
           readNoise: 3.57
         "4":
           <<: *A4
-          gain: 1.05
+          gain: 1.0591
           readNoise: 3.45
         "5":
           <<: *A5
-          gain: 1.03
+          gain: 1.0329
           readNoise: 3.3
         "6":
           <<: *A6
-          gain: 1.03
+          gain: 1.0309
           readNoise: 3.28
         "7":
           <<: *A7
-          gain: 1.05
+          gain: 1.0500
           readNoise: 3.51
     n4:
       <<: *n1

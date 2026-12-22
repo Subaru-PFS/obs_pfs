@@ -41,6 +41,10 @@ lsst.obs.base._instrument.StandardCuratedCalibrationDatasetTypes = dict(
         dimensions=("instrument", "detector", "arm", "spectrograph"),
         storageClass="Defects",
     ),
+    linearizer=dict(
+        dimensions=("instrument", "detector", "arm", "spectrograph"),
+        storageClass="Linearizer",
+    ),
 )
 
 
@@ -51,12 +55,14 @@ class PrimeFocusSpectrograph(Instrument):
     obsDataPackage = "drp_pfs_data"
     filterDefinitions = pfsFilterDefinitions
     pfsCategory: Optional[Literal["F", "L", "S"]] = None
-    standardCuratedDatasetTypes = frozenset(["defects"])
+    standardCuratedDatasetTypes = frozenset(["defects", "linearizer"])
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         packageDir = getPackageDir("obs_pfs")
         self.configPaths = [os.path.join(packageDir, "config")]
+        if self.pfsCategory is not None:
+            self.configPaths.append(os.path.join(packageDir, "config", f"pfs-{self.pfsCategory}"))
 
     @classmethod
     def getName(cls) -> str:
